@@ -1,77 +1,69 @@
-# Skylense Studio — Créateur d'affiches topographiques personnalisées
+# Skylense Studio — Créateur d'affiches cartographiques haute définition
 
-## Fonctionnalités du Studio
+**Skylense Studio** est une application web **100 % client-side** (sans backend ni inscription) permettant de transformer n'importe quel lieu au monde — ou un tracé GPS **Strava / GPX** — en affiche cartographique haute définition jusqu'à **50 Mégapixels** (PNG, SVG vectoriel pur, PDF).
 
-### 1. Véritable Moteur d'Isocontours Topo (Marching Squares)
-- Télécharge les données d'élévation MNT (Terrain-RGB mondial) via flux ouvert compatible CORS.
-- Échantillonne le modèle altimétrique en une matrice numérique d'altitudes réelles.
-- Exécute l'algorithme des **Marching Squares** avec interpolation linéaire sub-cellulaire pour tracer chaque courbe de niveau.
-- **Assemblage en polylignes continues** : réunit tous les segments contigus en boucles et chaînes fluides.
-- **Curseur de lissage fluide (Niveaux 0 à 6)** :
-  - *Niveau 0 (Brut)* : fidélité topographique stricte.
-  - *Niveau 3 (Standard)* : courbes naturelles organiques idéales pour affiche d'art.
-  - *Niveau 6 (Liquide Web)* : relaxation laplacienne + Chaikin d'amplitude pour de grandes ondulations artistiques épurées (parfait pour intégrations web, bannières et posters design).
-- **Filtre anti-bruit / micro-points** : élimine automatiquement les artefacts et micro-points isolés causés par des anomalies de 1 pixel dans le MNT.
-- **Pas d'élévation réglable** : 10 m, 20 m, 25 m, 50 m, 100 m, 150 m, 200 m, 250 m, 500 m.
-- **Courbes maîtresses renforcées** : mise en valeur automatique d'un niveau sur cinq avec trait plus épais.
-- **Ombrage 3D du relief (*Hillshade*)** : calcul de pente et d'azimut solaire (315° N-O) pour donner de la profondeur sous les courbes.
-
-### 2. Mode « Routes & Fleuves » (Moteur Vectoriel MVT OpenFreeMap)
-- **100% Client-Side & Quasi-Instantané (< 300 ms)** : télécharge en direct les vraies géométries vectorielles brutes issues des tuiles MVT/PBF d'**OpenFreeMap** via Cloudflare Edge CDN (100% gratuit, sans clé API, compatible CORS).
-- **Décodage MVT en JavaScript Pur** : décode à la volée les couches `transportation`, `water`, `waterway` et `place` du schéma OpenMapTiles via `pbf.js` et un parseur vectoriel natif intégré.
-- **Recherche de villes ultra-rapide via Photon (Komoot)** : géocodage mondial instantané sans limitation agressive.
-- **Hiérarchie urbaine soignée** :
-  - *Hydrographie complète* : polygones de plans d'eau (lacs, bassins, océans, fleuves larges) avec remplissage et contour, et polylignes de cours d'eau (rivières, canaux).
-  - *Axes majeurs & voies express* : autoroutes, périphériques, rocades et tronçons rapides (`motorway`, `trunk`).
-  - *Artères principales* : grands boulevards, avenues, routes nationales et départementales (`primary`, `secondary`, `tertiary`).
-  - *Rues locales & secondaires* : réseau viaire de quartier, rues résidentielles et allées piétonnes (`minor`, `residential`, `living_street`, `service`).
-- **Filtre de densité réglable** : *Intégrale* (toutes rues et venelles), *Standard* (équilibre urbain esthétique), *Épuré* (grands axes et boulevards), *Minimaliste* (voies express uniquement).
-- **Personnalisation chromatique totale** : couleur et épaisseur des fleuves/canaux, couleur de remplissage des lacs, couleur et épaisseur des routes principales et des rues de quartier, fond de carte indépendant ou lié, mode transparent (alpha).
-- **Toponymie urbaine native** : détection et affichage des communes, arrondissements et quartiers directement depuis les tuiles vectorielles.
-- **Exportations vectorielles et haute définition** : SVG vectoriel pur avec `<path>` groupés par calque, PNG jusqu'à 50 Mpx et PDF d'art.
+Tous les calculs (décodage altimétrique, vectorisation, rendu GPU WebGL2, assemblage tuilé et export) s'exécutent localement dans votre navigateur.
 
 ---
 
-## Clés d'API & Sécurité GitHub
+## Fonctionnalités principales
 
-L'application est conçue pour fonctionner **100 % gratuitement et sans aucune inscription** dès son ouverture :
-- MNT altimétrique mondial : ouvert, gratuit, sans clé.
-- Noms des lieux & toponymie : flux **ESRI ArcGIS Boundaries & Places** (100% gratuit, **SANS aucun filigrane**, sans inscription).
-- Dalles raster : IGN Géoplateforme, OpenTopoMap et OpenStreetMap (libres et ouverts).
+### 1. Cinq modes de rendu cartographique
+- **Topo (Courbes de niveau)** :
+  - Télécharge les données altimétriques MNT (Terrain-RGB / Terrarium) et exécute l'algorithme des **Marching Squares** avec interpolation linéaire sub-cellulaire.
+  - Assemblage en polylignes continues, filtrage anti-bruit, lissage progressif (**Laplacien + Chaikin**, niveaux `0` à `6`), pas d'élévation réglable (`10 m` à `500 m`) et fréquence des courbes maîtresses configurable.
+- **Routes & Fleuves (MVT Vectoriel)** :
+  - Décodage en JavaScript pur des tuiles vectorielles **OpenFreeMap / OpenMapTiles** (`.pbf`) : mers, lacs, cours d'eau, autoroutes, axes principaux et maillage de rues locales, avec filtre de densité.
+- **Relief Ombré 3D (WebGL2 GPU)** :
+  - Pipeline 2D accéléré GPU (`relief-renderer.js`) prenant la heightmap `Float32` (`R32F`) en entrée :
+    - Interpolation **bicubique Catmull-Rom** en GLSL (suppression de l'effet d'escalier sur les pentes),
+    - Calcul des normales (**Sobel**), exagération verticale (`zFactor`),
+    - Lumière directionnelle (azimut `0–360°` avec boussole interactive, élévation `5–85°`),
+    - **Ombres portées** par ray-marching 2D dans le shader,
+    - **Ambient Occlusion** multi-rayons dans les vallées et ravins,
+    - Colorisation **Duotone** perceptuelle linéaire ou **Calque Alpha** transparent (prêt pour `multiply`, `screen`, `overlay`).
+- **Rando IGN / Raster** :
+  - Assemblage haute résolution des dalles **IGN Géoplateforme** (Plan IGN, Ortho), **OpenTopoMap**, **OpenStreetMap** et surcouche sentiers **Waymarked Trails**.
+- **Mode Mix (Multi-calques)** :
+  - Combine librement **Relief Ombré 3D + Courbes de niveau + Hydrographie + Routes** sur une même affiche, avec export GPU tuilé jusqu'à 50 Mpx et SVG.
 
-### Si vous souhaitez ajouter vos propres clés d'API gratuites :
-Vous pouvez débloquer des couches HD supplémentaires (Mapbox Satellite, Carto Voyager, Stadia/Stamen) :
+### 2. Import GPX / Strava & Cadrage interactif
+- **Tracé GPX / Strava** : import local par fichier `.gpx` (aucun upload serveur), personnalisation du trait, halo, marqueurs départ/arrivée et coloration par dénivelé.
+- **Cadre de visée manuel** : formats prédéfinis (A4 Portrait/Paysage, Carré, Panorama 21:9) ou **dimensions personnalisées** (`cm`, `mm`, `in`, `px`), redimensionnement direct par poignées sur la carte (sans être bloqué par le zoom Leaflet), bascule Portrait/Paysage et **rotation libre** du cadre avec projection Mercator affine cohérente (et compensation automatique de l'azimut solaire).
 
-1. **Directement dans l'application** :
-   - Cliquez sur **`Réglages Clés API`** dans l'en-tête de la barre latérale.
-   - Collez vos clés gratuites et cliquez sur « Enregistrer ».
-   - Les clés sont stockées dans le `localStorage` de votre navigateur. **Elles ne sont jamais envoyées.**
+### 3. Toponymie intelligente & Palettes
+- **Placement anti-chevauchement** : détection de boîtes englobantes partagée entre sommets et communes/villes (8 positions candidates autour de chaque repère) sur Canvas et SVG.
+- **Filtre de densité des localités** : *Grandes villes uniquement*, *Villes & bourgs*, *Villes & villages*, ou *Tout afficher (incl. quartiers & hameaux)*.
+- **12 palettes adaptées par mode** + **Mode Alpha Clair / Sombre** (aperçu sur damier neutre clair ou sombre selon le fond final prévu).
 
+### 4. Exports haute définition
+- **PNG jusqu'à 50 Mpx** (tuilage GPU WebGL2 sans couture contournant la limite `MAX_TEXTURE_SIZE` des navigateurs, ex. `5950 × 8420`, `7071 × 7071`, `10800 × 4628`).
+- **SVG vectoriel pur (`.svg`)** avec calques `<g>` groupés (prêt pour Illustrator, Inkscape, découpe laser ou traceur).
+- **PDF haute définition (`.pdf`)** prêt pour l'impression.
 
-### 2. Calques Vectoriels Débrayables
-- [x] **Courbes de niveau principales**
-- [x] **Lignes maîtresses renforcées**
-- [x] **Ombrage de relief 3D**
-- [x] **Noms des lieux & sommets (Toponymie)**
-- [x] **Cartouche d'art, échelle & rose des vents**
-- [x] **Mode « Lignes Topo Pures »** : un simple clic masque instantanément tous les textes et cartouches pour ne conserver que la géométrie pure des courbes !
+---
 
-### 3. Formats d'Exportation
-- **Export SVG Vectoriel Pur (.svg)** :
-  - Véritable fichier SVG vectoriel avec des balises `<path d="..." />` groupées par calques (`<g id="courbes-maitresses">`, `<g id="courbes-secondaires">`).
-  - Résolution infinie, éditable dans Adobe Illustrator, Inkscape, et prêt pour les découpeuses laser ou traceurs CNC.
-- **Export PDF Haute Définition (.pdf)** :
-  - Fichier PDF vectoriel prêt pour l'imprimeur (mise en page A4 ou sur mesure).
-- **Export PNG jusqu'à 50 Mégapixels** :
-  - **150 DPI Standard** (~4 Mpx)
-  - **300 DPI Pro** (~9 Mpx - A4 Print)
-  - **4K Ultra HD** (~16 Mpx)
-  - **50 Mégapixels** (~50 Mpx : $7071 \times 7071$ px en carré ou $8420 \times 5950$ px en A4).
+## Stack & Techniques Open Source / Open Data
 
-### 4. Thèmes & Esthétique
-- **Émeraude & Vert** (fond `#14382c` et courbes blanches/menthe, fidèle au modèle *« Back to the Nature »*).
-- **Ardoise & Blanc** (style minimaliste contemporain).
-- **Blueprint Cyan** (plan technique d'architecte).
-- **Sépia Parchemin** (carte ancienne d'explorateur).
-- **Noir & Or** (charbon et or champagne).
-- **Fond Transparent** (PNG et SVG avec transparence alpha pour intégration graphique directe).
+### Technologies & algorithmes
+- **WebGL2 / GLSL ES 3.00** : moteur de rendu relief sur texture `R32F` (`relief-renderer.js`), Catmull-Rom, Sobel, ray-marching d'ombres portées, Ambient Occlusion et rendu tuilé haute résolution.
+- **HTML5 Canvas 2D & SVG natif** : rendu vectoriel multi-calques, export HD et génération SVG pure.
+- **Algorithmie cartographique** : Marching Squares sub-cellulaire, lissage Chaikin / relaxation laplacienne, projection Mercator affine sous rotation, placement de labels sans collision.
+
+### Bibliothèques & polices
+- **[Leaflet 1.9.4](https://leafletjs.com/)** (`BSD-2-Clause`) — carte interactive de sélection.
+- **[pbf](https://github.com/parcellabs/pbf)** — décodage rapide des tuiles vectorielles Protocol Buffers (`.pbf` / MVT).
+- **[jsPDF 2.5.1](https://github.com/parallax/jsPDF)** (`MIT`) — génération de PDF côté client.
+- **[Google Fonts](https://fonts.google.com/)** (`SIL Open Font License`) — typographies d'affiches.
+
+### Données géographiques & services ouverts
+- **Élévation (MNT)** : [AWS Terrain Tiles (Terrarium)](https://registry.opendata.aws/terrain-tiles/) et [Re:Earth Terrain-RGB](https://reearth-io.github.io/terrain/).
+- **Vecteurs & fonds de carte** : [OpenFreeMap](https://openfreemap.org/) / [OpenMapTiles](https://openmaptiles.org/), [OpenStreetMap](https://www.openstreetmap.org/) (`ODbL`), [OpenTopoMap](https://www.opentopomap.org/), [IGN Géoplateforme](https://geoservices.ign.fr/), [Waymarked Trails](https://waymarkedtrails.org/).
+- **Géocodage & toponymie** : [Photon (Komoot)](https://photon.komoot.io/), [Nominatim](https://nominatim.org/), [Overpass API](https://overpass-api.de/), [API Découpage administratif (`geo.api.gouv.fr`)](https://geo.api.gouv.fr/).
+
+---
+
+## Confidentialité & Clés API optionnelles
+
+- **Zéro serveur applicatif** : l'ensemble des traitements (y compris les fichiers **GPX / Strava** et le rendu **WebGL2 / Canvas**) reste strictement local dans votre navigateur.
+- Des clés API personnelles optionnelles (Mapbox, Stadia Maps, CARTO, Geoapify) peuvent être ajoutées via le bouton **Réglages Clés API** ; elles sont stockées uniquement dans votre `localStorage`.

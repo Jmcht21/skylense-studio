@@ -567,6 +567,14 @@ async function fetchUrbanVectorTiles(bbox, density = 'standard', options = {}) {
         function toPosterPoint(p, extent) {
             const gx = (tx + p.x / extent) / numTiles;
             const gy = (ty + p.y / extent) / numTiles;
+            if (bbox && bbox.uVec) {
+                const dx = gx - bbox.origin.x;
+                const dy = gy - bbox.origin.y;
+                return {
+                    x: (dx * bbox.vVec.y - dy * bbox.vVec.x) / bbox.det,
+                    y: (bbox.uVec.x * dy - bbox.uVec.y * dx) / bbox.det
+                };
+            }
             return {
                 x: (gx - westNormX) / deltaNormX,
                 y: (gy - northNormY) / deltaNormY
@@ -586,7 +594,8 @@ async function fetchUrbanVectorTiles(bbox, density = 'standard', options = {}) {
         }
 
         // 1. Calque Transportation : Réseau routier hiérarchisé
-        const transLayer = tile.layers.transportation;
+        const wantsAnyRoad = options.includeMotorways !== false || options.includePrimary !== false || options.includeResidential !== false;
+        const transLayer = wantsAnyRoad ? tile.layers.transportation : null;
         if (transLayer) {
             const len = transLayer.length;
             for (let i = 0; i < len; i++) {
@@ -1343,10 +1352,20 @@ function normalizeToponymName(name) {
 function projectLatLngToPosterNorm(lat, lng, bbox) {
     const rad = (v) => Math.max(-85.05112878, Math.min(85.05112878, v)) * Math.PI / 180;
     const mercY = (v) => (1 - Math.log(Math.tan(rad(v)) + 1 / Math.cos(rad(v))) / Math.PI) / 2;
+    const mx = (lng + 180) / 360;
+    const my = mercY(lat);
+    if (bbox && bbox.uVec) {
+        const dx = mx - bbox.origin.x;
+        const dy = my - bbox.origin.y;
+        return {
+            x: (dx * bbox.vVec.y - dy * bbox.vVec.x) / bbox.det,
+            y: (bbox.uVec.x * dy - bbox.uVec.y * dx) / bbox.det
+        };
+    }
     const northY = mercY(bbox.north);
     const southY = mercY(bbox.south);
     const normX = (lng - bbox.west) / ((bbox.east - bbox.west) || 1e-9);
-    const normY = (mercY(lat) - northY) / ((southY - northY) || 1e-9);
+    const normY = (my - northY) / ((southY - northY) || 1e-9);
     return { x: normX, y: normY };
 }
 
@@ -1972,7 +1991,7 @@ function getLabelsTileUrl() {
 let studioFontRenderToken = 0;
 
 const appState = {
-    // Mode d'action principal : 'vector' (Courbes DEM), 'raster' (Dalles IGN), ou 'roads' (Routes & Fleuves)
+    // Mode d'action principal : 'vector', 'raster', 'roads', 'relief', ou 'mix'
     activeMode: 'vector',
     navBasemapKey: 'openTopo', // Fond de carte interactif actif pour naviguer (commun à tous les modes)
 
@@ -1984,7 +2003,11 @@ const appState = {
     rasterLayerKey: 'openTopo',
     formatKey: 'a4-portrait',
     customFormat: { w: 50, h: 70, unit: 'cm' },
+    frameScale: 1.0,
+    frameRotationDeg: 0,
+    currentFrameGeo: null,
     themeKey: 'dark',
+    alphaTone: 'light', // 'light' (aperçu fond clair / encre foncée) ou 'dark' (aperçu fond sombre / encre blanche)
     resolutionKey: 'hd',
     fontFamily: 'Montserrat',
     titleText: 'MASSIF DU VERCORS',
@@ -2000,10 +2023,43 @@ const appState = {
     showMajorContours: true,
     showPeaks: true,           // Affichage des sommets & altitudes (▲)
     showContourLabels: false,  // Graduations d'altitude sur les courbes (désactivées par défaut)
-    showHillshade: false,      // Désactivé par défaut
     showLabels: true,          // Villes & Communes (activées par défaut)
+    citiesLevel: 'villages',   // 'major' | 'towns' | 'villages' | 'all'
     showScaleNorth: true,
     highlightTrails: true,     // Mode raster rando : faire ressortir les sentiers balisés
+
+    // Paramètres du Moteur Relief Ombré (WebGL2 Shaded Relief)
+    reliefDemSize: 1600,
+    reliefShowContours: false,
+    showReliefLayer: true,
+    relief: {
+        zFactor: 2.2,
+        azimuth: 315,
+        elevation: 30,
+        enableShadows: true,
+        shadowSoftness: 0.04,
+        aoStrength: 0.55,
+        smooth: 0.0,
+        hypsoTint: 0.08,
+        alphaMode: 0,           // 0 = Duotone opaque, 1 = Alpha (Ombres+Lumières), 2 = Alpha Ombres (Multiply)
+        blendMode: 'source-over',
+        plainLevel: 0.16,
+        contrast: 1.25,
+        gamma: 1.15,
+        shadowColor: '#07080A',
+        highlightColor: '#D4B66A'
+    },
+
+    // Paramètres du Mode Mix (Multi-calques)
+    mixSettings: {
+        includeRelief: true,
+        includeContours: true,
+        includeWater: true,
+        includeRoads: false,
+        contourStep: 50,
+        roadsDensity: 'standard',
+        demSize: 1600
+    },
 
     // Paramètres du Moteur Routes & Fleuves
     roadsDensity: 'standard',  // 'all', 'standard', 'major', 'minimal'
@@ -2041,6 +2097,9 @@ const appState = {
         roadsMinorWidth: 0.8,
         waterWidth: 2.4
     },
+
+    activePaletteKey: 'gold',
+    paletteCustomModified: false,
 
     // Cache des données vectorielles compilées
     compiledData: null,
@@ -2217,8 +2276,8 @@ function updateInteractiveMapDisplay() {
     const tilePane = document.querySelector('.leaflet-tile-pane');
     if (!mapContainer || !tilePane) return;
 
-    // Filtre thématique élégant et non-agressif (identique pour les modes vectoriel et routes & fleuves)
-    if (appState.activeMode === 'vector' || appState.activeMode === 'roads') {
+    // Filtre thématique élégant et non-agressif (identique pour les modes vectoriel, routes, relief et mix)
+    if (appState.activeMode === 'vector' || appState.activeMode === 'roads' || appState.activeMode === 'relief' || appState.activeMode === 'mix') {
         if (appState.navBasemapKey === 'ignOrtho') {
             mapContainer.style.backgroundColor = '#0b0f17';
             tilePane.style.filter = 'brightness(90%) contrast(105%)';
@@ -2257,50 +2316,88 @@ function applySubtleThemeFilter(themeKey) {
  * 6. CADRE DE VISÉE & CALCULS GÉODÉSIQUES EN DIRECT
  * ------------------------------------------------------------------------------
  */
+function getMaxCropFrameBounds() {
+    const overlay = document.getElementById('crop-overlay');
+    if (!overlay) return { maxFrameW: 500, maxFrameH: 700 };
+    const overlayW = overlay.clientWidth;
+    const overlayH = overlay.clientHeight;
+    const pad = overlayW < 560 ? 24 : 60;
+    return {
+        maxFrameW: Math.min(overlayW * 0.88, Math.max(80, overlayW - pad)),
+        maxFrameH: Math.min(overlayH * 0.86, Math.max(80, overlayH - pad))
+    };
+}
+
+function computeBaseFrameSize(ratio, maxFrameW, maxFrameH) {
+    const safeRatio = Math.max(0.15, Number(ratio) || 1.0);
+    let baseW, baseH;
+    if (safeRatio <= 1.0) {
+        baseH = maxFrameH;
+        baseW = baseH * safeRatio;
+        if (baseW > maxFrameW) {
+            baseW = maxFrameW;
+            baseH = baseW / safeRatio;
+        }
+    } else {
+        baseW = maxFrameW;
+        baseH = baseW / safeRatio;
+        if (baseH > maxFrameH) {
+            baseH = maxFrameH;
+            baseW = baseH * safeRatio;
+        }
+    }
+    return { baseW, baseH };
+}
+
+let frameBboxSyncTimer = null;
+
 function updateFrameDimensions() {
     const frame = document.getElementById('crop-frame');
     const overlay = document.getElementById('crop-overlay');
     const format = POSTER_FORMATS[appState.formatKey];
     if (!frame || !format || !overlay) return;
 
-    const overlayW = overlay.clientWidth;
-    const overlayH = overlay.clientHeight;
+    const { maxFrameW, maxFrameH } = getMaxCropFrameBounds();
+    const { baseW, baseH } = computeBaseFrameSize(format.ratio, maxFrameW, maxFrameH);
 
-    const pad = overlayW < 560 ? 24 : 60;
-    const maxFrameW = Math.min(overlayW * 0.88, Math.max(80, overlayW - pad));
-    const maxFrameH = Math.min(overlayH * 0.86, Math.max(80, overlayH - pad));
+    const scale = Math.max(0.18, Math.min(1.0, appState.frameScale || 1.0));
+    const frameW = Math.max(80, Math.round(baseW * scale));
+    const frameH = Math.max(80, Math.round(baseH * scale));
 
-    let frameW, frameH;
-    const targetRatio = format.ratio;
+    frame.style.width = `${frameW}px`;
+    frame.style.height = `${frameH}px`;
+    frame.classList.toggle('custom-resize-active', appState.formatKey === 'custom');
 
-    if (targetRatio <= 1.0) {
-        frameH = maxFrameH;
-        frameW = frameH * targetRatio;
-        if (frameW > maxFrameW) {
-            frameW = maxFrameW;
-            frameH = frameW / targetRatio;
-        }
-    } else {
-        frameW = maxFrameW;
-        frameH = frameW / targetRatio;
-        if (frameH > maxFrameH) {
-            frameH = maxFrameH;
-            frameW = frameH * targetRatio;
-        }
+    const rot = Math.round(appState.frameRotationDeg || 0);
+    frame.style.transform = rot !== 0 ? `rotate(${rot}deg)` : '';
+
+    const anglePill = document.getElementById('crop-angle-pill');
+    if (anglePill) {
+        anglePill.style.display = rot !== 0 ? 'inline-block' : 'none';
+        anglePill.innerText = `${rot}° ↺`;
     }
-
-    frame.style.width = `${Math.round(frameW)}px`;
-    frame.style.height = `${Math.round(frameH)}px`;
+    const rotInput = document.getElementById('input-frame-rotation');
+    const rotLabel = document.getElementById('label-frame-rotation');
+    if (rotInput) rotInput.value = rot;
+    if (rotLabel) rotLabel.innerText = `${rot}°`;
 
     const dim = format[appState.resolutionKey];
-    if (appState.formatKey === 'custom') {
-        const u = appState.customFormat.unit || 'cm';
-        document.getElementById('frame-ratio-label').innerText = `Format Custom (${appState.customFormat.w} × ${appState.customFormat.h} ${u} — ${dim.width} × ${dim.height} px)`;
-    } else {
-        document.getElementById('frame-ratio-label').innerText = `${format.name} (${dim.width} × ${dim.height} px)`;
+    const ratioLabel = document.getElementById('frame-ratio-label');
+    if (ratioLabel) {
+        if (appState.formatKey === 'custom') {
+            const u = appState.customFormat.unit || 'cm';
+            ratioLabel.innerText = `Format Custom (${appState.customFormat.w} × ${appState.customFormat.h} ${u} — ${dim.width} × ${dim.height} px)`;
+        } else {
+            ratioLabel.innerText = `${format.name} (${dim.width} × ${dim.height} px)`;
+        }
     }
 
-    setTimeout(updateBoundingBox, 50);
+    if (frameBboxSyncTimer) clearTimeout(frameBboxSyncTimer);
+    if (frame.classList.contains('is-interacting')) {
+        updateBoundingBox();
+    } else {
+        frameBboxSyncTimer = setTimeout(updateBoundingBox, 50);
+    }
 }
 
 function updateBoundingBox() {
@@ -2312,26 +2409,59 @@ function updateBoundingBox() {
 
     const mapRect = mapElem.getBoundingClientRect();
     const frameRect = frameElem.getBoundingClientRect();
+    const cx = (frameRect.left + frameRect.right) * 0.5 - mapRect.left;
+    const cy = (frameRect.top + frameRect.bottom) * 0.5 - mapRect.top;
+    const fw = parseFloat(frameElem.style.width) || frameRect.width;
+    const fh = parseFloat(frameElem.style.height) || frameRect.height;
+    const rotDeg = appState.frameRotationDeg || 0;
+    const rad = rotDeg * Math.PI / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
 
-    const nwPoint = L.point(frameRect.left - mapRect.left, frameRect.top - mapRect.top);
-    const sePoint = L.point(frameRect.right - mapRect.left, frameRect.bottom - mapRect.top);
+    const toMapPt = (lx, ly) => L.point(cx + lx * cos - ly * sin, cy + lx * sin + ly * cos);
+    const llTL = appState.map.containerPointToLatLng(toMapPt(-fw * 0.5, -fh * 0.5));
+    const llTR = appState.map.containerPointToLatLng(toMapPt(fw * 0.5, -fh * 0.5));
+    const llBL = appState.map.containerPointToLatLng(toMapPt(-fw * 0.5, fh * 0.5));
+    const llBR = appState.map.containerPointToLatLng(toMapPt(fw * 0.5, fh * 0.5));
+    const llCenter = appState.map.containerPointToLatLng(L.point(cx, cy));
 
-    const nwLatLng = appState.map.containerPointToLatLng(nwPoint);
-    const seLatLng = appState.map.containerPointToLatLng(sePoint);
+    const lats = [llTL.lat, llTR.lat, llBL.lat, llBR.lat];
+    const lngs = [llTL.lng, llTR.lng, llBL.lng, llBR.lng];
+    const north = Math.max(...lats);
+    const south = Math.min(...lats);
+    const west = Math.min(...lngs);
+    const east = Math.max(...lngs);
 
-    const north = Math.max(nwLatLng.lat, seLatLng.lat);
-    const south = Math.min(nwLatLng.lat, seLatLng.lat);
-    const west = Math.min(nwLatLng.lng, seLatLng.lng);
-    const east = Math.max(nwLatLng.lng, seLatLng.lng);
+    const mTL = { x: gpxLngToNormX(llTL.lng), y: gpxLatToNormY(llTL.lat) };
+    const mTR = { x: gpxLngToNormX(llTR.lng), y: gpxLatToNormY(llTR.lat) };
+    const mBL = { x: gpxLngToNormX(llBL.lng), y: gpxLatToNormY(llBL.lat) };
+    const uVec = { x: mTR.x - mTL.x, y: mTR.y - mTL.y };
+    const vVec = { x: mBL.x - mTL.x, y: mBL.y - mTL.y };
+    const det = (uVec.x * vVec.y - uVec.y * vVec.x) || 1e-12;
 
-    appState.currentBBox = { north, south, east, west };
+    appState.currentFrameGeo = {
+        north,
+        south,
+        east,
+        west,
+        centerLat: llCenter.lat,
+        centerLng: llCenter.lng,
+        rotationDeg: rotDeg,
+        origin: mTL,
+        uVec,
+        vVec,
+        det
+    };
+    appState.currentBBox = appState.currentFrameGeo;
     appState.currentCenter = {
-        lat: (north + south) / 2,
-        lng: (east + west) / 2
+        lat: llCenter.lat,
+        lng: llCenter.lng
     };
 
-    document.getElementById('bbox-values').innerText = 
-        `N: ${north.toFixed(4)}° | S: ${south.toFixed(4)}° | O: ${west.toFixed(4)}° | E: ${east.toFixed(4)}°`;
+    const bboxEl = document.getElementById('bbox-values');
+    if (bboxEl) {
+        bboxEl.innerText = `N: ${north.toFixed(4)}° | S: ${south.toFixed(4)}° | O: ${west.toFixed(4)}° | E: ${east.toFixed(4)}°`;
+    }
 
     updateLivePreview();
 }
@@ -2433,16 +2563,25 @@ async function fetchDemTileWithFallback(targetZoom, tx, ty) {
             format: 'terrain-rgb'
         });
     }
+    if (targetZoom >= 15) {
+        // Zoom 15 supporté nativement par AWS Terrarium (évite des 404 ReEarth à z15)
+        candidates.push({
+            url: `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${targetZoom}/${tx}/${ty}.png`,
+            format: 'terrarium'
+        });
+    }
     // Source 1 : ReEarth Terrain-RGB
     candidates.push({
         url: DEM_ELEVATION_URL.replace('{z}', targetZoom).replace('{x}', tx).replace('{y}', ty),
         format: 'terrain-rgb'
     });
-    // Source 2 : AWS S3 Open Data Terrarium (haute résilience infrastructure Amazon mondiale)
-    candidates.push({
-        url: `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${targetZoom}/${tx}/${ty}.png`,
-        format: 'terrarium'
-    });
+    if (targetZoom < 15) {
+        // Source 2 : AWS S3 Open Data Terrarium (haute résilience infrastructure Amazon mondiale)
+        candidates.push({
+            url: `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${targetZoom}/${tx}/${ty}.png`,
+            format: 'terrarium'
+        });
+    }
 
     for (const cand of candidates) {
         const img = await fetchTile(cand.url, 1);
@@ -2457,6 +2596,9 @@ async function fetchDemTileWithFallback(targetZoom, tx, ty) {
  * Décode la grille altimétrique 2D depuis les dalles altimétriques
  */
 async function fetchElevationGrid(bbox, targetZoom, sampleSize = 650) {
+    if (bbox && bbox.uVec && Math.abs(bbox.rotationDeg || 0) > 0.25) {
+        return fetchReliefElevationData(bbox, targetZoom, sampleSize);
+    }
     const nwMercator = appState.map.project(L.latLng(bbox.north, bbox.west), targetZoom);
     const seMercator = appState.map.project(L.latLng(bbox.south, bbox.east), targetZoom);
 
@@ -2574,8 +2716,260 @@ async function fetchElevationGrid(bbox, targetZoom, sampleSize = 650) {
         }
     }
 
+    const mercSpanX = Math.max(1e-6, seMercator.x - nwMercator.x);
+    const mercSpanY = Math.max(1e-6, seMercator.y - nwMercator.y);
+    const latCenter = (bbox.north + bbox.south) * 0.5;
+    const metersPerMercPx = (40075016.686 * Math.cos(latCenter * Math.PI / 180)) / (256 * Math.pow(2, targetZoom));
+    const worldWidthMeters = mercSpanX * metersPerMercPx;
+    const worldHeightMeters = mercSpanY * metersPerMercPx;
+
     console.log(`[Skylense Studio] Grille DEM prête : ${gridW}×${gridH} points, de ${Math.round(minH)}m à ${Math.round(maxH)}m`);
-    return { grid, gridW, gridH, minH, maxH };
+    return { grid, gridW, gridH, minH, maxH, worldWidthMeters, worldHeightMeters };
+}
+
+/**
+ * Instance singleton et planificateur RAF pour le moteur WebGL2 Relief Ombré
+ */
+let _reliefRendererInstance = null;
+let _reliefPreviewRafId = null;
+
+function getReliefRenderer() {
+    if (typeof ReliefRenderer === 'undefined' || !ReliefRenderer.isSupported()) {
+        return null;
+    }
+    if (!_reliefRendererInstance) {
+        _reliefRendererInstance = new ReliefRenderer();
+    }
+    return _reliefRendererInstance;
+}
+
+function scheduleStudioPreviewRender() {
+    if (_reliefPreviewRafId !== null) return;
+    _reliefPreviewRafId = requestAnimationFrame(() => {
+        _reliefPreviewRafId = null;
+        renderStudioPreview();
+    });
+}
+
+function formatAzimuthLabel(deg) {
+    const a = ((Math.round(deg) % 360) + 360) % 360;
+    const dirs = ['N', 'N-E', 'E', 'S-E', 'S', 'S-O', 'O', 'N-O'];
+    return `${a}° (${dirs[Math.round(a / 45) % 8]})`;
+}
+
+function computeMercatorWorldSizeMeters(bbox, nwMercator, seMercator, targetZoom) {
+    const latCenter = (bbox.north + bbox.south) * 0.5;
+    const metersPerMercPx = (40075016.686 * Math.cos(latCenter * Math.PI / 180)) / (256 * Math.pow(2, targetZoom));
+    const mercSpanX = Math.max(1e-6, seMercator.x - nwMercator.x);
+    const mercSpanY = Math.max(1e-6, seMercator.y - nwMercator.y);
+    return {
+        worldWidthMeters: mercSpanX * metersPerMercPx,
+        worldHeightMeters: mercSpanY * metersPerMercPx
+    };
+}
+
+/**
+ * Décodage haute précision 1:1 de chaque tuile MNT à sa résolution native exacte
+ * (évite tout étirement Canvas 256->512 avant décodage RGB) et gère les cadres orientés (rotation).
+ */
+async function fetchReliefElevationData(bbox, targetZoom, maxGridSize = 1600) {
+    const nwMercator = appState.map.project(L.latLng(bbox.north, bbox.west), targetZoom);
+    const seMercator = appState.map.project(L.latLng(bbox.south, bbox.east), targetZoom);
+    const worldPx = 256 * Math.pow(2, targetZoom);
+    const numTiles = Math.pow(2, targetZoom);
+
+    const minTileX = Math.max(0, Math.floor(nwMercator.x / 256));
+    const maxTileX = Math.min(numTiles - 1, Math.floor(seMercator.x / 256));
+    const minTileY = Math.max(0, Math.floor(nwMercator.y / 256));
+    const maxTileY = Math.min(numTiles - 1, Math.floor(seMercator.y / 256));
+
+    const tilePromises = [];
+    for (let tx = minTileX; tx <= maxTileX; tx++) {
+        for (let ty = minTileY; ty <= maxTileY; ty++) {
+            tilePromises.push({ tx, ty, promise: fetchDemTileWithFallback(targetZoom, tx, ty) });
+        }
+    }
+
+    const loadedTiles = await Promise.all(tilePromises.map(async t => {
+        const res = await t.promise;
+        return { tx: t.tx, ty: t.ty, img: res.img, format: res.format };
+    }));
+
+    // Décoder chaque tuile séparément à sa propre taille native exacte (256x256 ou 512x512)
+    const tileMap = new Map();
+    const reusableCanvas = document.createElement('canvas');
+    const reusableCtx = reusableCanvas.getContext('2d', { willReadFrequently: true });
+    let validSum = 0;
+    let validCount = 0;
+    let maxNativeScale = 1;
+
+    for (const t of loadedTiles) {
+        if (!t.img || !t.img.naturalWidth || !t.img.naturalHeight) continue;
+        const tw = t.img.naturalWidth;
+        const th = t.img.naturalHeight;
+        maxNativeScale = Math.max(maxNativeScale, tw / 256);
+
+        if (reusableCanvas.width !== tw || reusableCanvas.height !== th) {
+            reusableCanvas.width = tw;
+            reusableCanvas.height = th;
+        }
+        reusableCtx.clearRect(0, 0, tw, th);
+        reusableCtx.drawImage(t.img, 0, 0, tw, th);
+        const raw = reusableCtx.getImageData(0, 0, tw, th).data;
+        const arr = new Float32Array(tw * th);
+        arr.fill(NaN);
+        const isTerrarium = t.format === 'terrarium';
+
+        for (let i = 0; i < tw * th; i++) {
+            const si = i * 4;
+            if (raw[si + 3] === 0) continue;
+            const r = raw[si];
+            const g = raw[si + 1];
+            const b = raw[si + 2];
+            const elev = isTerrarium
+                ? (r * 256 + g + b / 256) - 32768
+                : -10000 + ((r * 65536 + g * 256 + b) * 0.1);
+            arr[i] = elev;
+            validSum += elev;
+            validCount++;
+        }
+        tileMap.set(`${t.tx},${t.ty}`, { w: tw, h: th, data: arr });
+    }
+
+    const fallbackElev = validCount > 0 ? validSum / validCount : 0;
+    for (const tile of tileMap.values()) {
+        const d = tile.data;
+        for (let i = 0; i < d.length; i++) {
+            if (Number.isNaN(d[i])) d[i] = fallbackElev;
+        }
+    }
+
+    // Calcul de l'emprise en Mercator (supporte rotation et redimensionnement manuel)
+    const hasAffine = !!(bbox && bbox.uVec);
+    const frameOriginX = hasAffine ? bbox.origin.x * worldPx : nwMercator.x;
+    const frameOriginY = hasAffine ? bbox.origin.y * worldPx : nwMercator.y;
+    const uPxX = hasAffine ? bbox.uVec.x * worldPx : (seMercator.x - nwMercator.x);
+    const uPxY = hasAffine ? bbox.uVec.y * worldPx : 0;
+    const vPxX = hasAffine ? bbox.vVec.x * worldPx : 0;
+    const vPxY = hasAffine ? bbox.vVec.y * worldPx : (seMercator.y - nwMercator.y);
+
+    const framePxW = Math.max(1, Math.hypot(uPxX, uPxY));
+    const framePxH = Math.max(1, Math.hypot(vPxX, vPxY));
+    const aspect = framePxH / framePxW;
+    const longNative = Math.max(framePxW, framePxH) * maxNativeScale;
+
+    const renderer = getReliefRenderer();
+    const gpuLimit = renderer ? Math.min(maxGridSize, renderer.maxTextureSize) : maxGridSize;
+    const targetLong = Math.max(512, Math.min(gpuLimit, Math.round(longNative)));
+
+    let gridW, gridH;
+    if (aspect <= 1) {
+        gridW = targetLong;
+        gridH = Math.max(16, Math.round(targetLong * aspect));
+    } else {
+        gridH = targetLong;
+        gridW = Math.max(16, Math.round(targetLong / aspect));
+    }
+
+    function sampleTileElevationAtWorldMercPx(wx, wy) {
+        const ftx = wx / 256;
+        const fty = wy / 256;
+        const tx = Math.max(minTileX, Math.min(maxTileX, Math.floor(ftx)));
+        const ty = Math.max(minTileY, Math.min(maxTileY, Math.floor(fty)));
+        const tile = tileMap.get(`${tx},${ty}`);
+        if (!tile) return fallbackElev;
+
+        const px = Math.min(tile.w - 1, Math.max(0, (ftx - tx) * tile.w - 0.5));
+        const py = Math.min(tile.h - 1, Math.max(0, (fty - ty) * tile.h - 0.5));
+        const x0 = Math.floor(px);
+        const y0 = Math.floor(py);
+        const x1 = Math.min(tile.w - 1, x0 + 1);
+        const y1 = Math.min(tile.h - 1, y0 + 1);
+        const fx = px - x0;
+        const fy = py - y0;
+
+        const r0 = y0 * tile.w;
+        const r1 = y1 * tile.w;
+        const h00 = tile.data[r0 + x0];
+        const h10 = tile.data[r0 + x1];
+        const h01 = tile.data[r1 + x0];
+        const h11 = tile.data[r1 + x1];
+        const top = h00 + (h10 - h00) * fx;
+        const bot = h01 + (h11 - h01) * fx;
+        return top + (bot - top) * fy;
+    }
+
+    const grid = new Float32Array(gridW * gridH);
+    let minH = Infinity;
+    let maxH = -Infinity;
+
+    for (let gy = 0; gy < gridH; gy++) {
+        const ny = gy / Math.max(1, gridH - 1);
+        const rowBaseX = frameOriginX + ny * vPxX;
+        const rowBaseY = frameOriginY + ny * vPxY;
+        const dstRow = gy * gridW;
+
+        for (let gx = 0; gx < gridW; gx++) {
+            const nx = gx / Math.max(1, gridW - 1);
+            const wx = rowBaseX + nx * uPxX;
+            const wy = rowBaseY + nx * uPxY;
+            const alt = sampleTileElevationAtWorldMercPx(wx, wy);
+            grid[dstRow + gx] = alt;
+            if (alt < minH) minH = alt;
+            if (alt > maxH) maxH = alt;
+        }
+    }
+
+    if (minH === Infinity) { minH = 0; maxH = 1000; }
+    const latCenter = (bbox.north + bbox.south) * 0.5;
+    const metersPerMercPx = (40075016.686 * Math.cos(latCenter * Math.PI / 180)) / worldPx;
+    const worldWidthMeters = framePxW * metersPerMercPx;
+    const worldHeightMeters = framePxH * metersPerMercPx;
+
+    console.log(`[Skylense Studio] MNT Relief Float32 natif : ${gridW}×${gridH} texels (${Math.round(worldWidthMeters)}×${Math.round(worldHeightMeters)}m), z=${targetZoom}, de ${Math.round(minH)}m à ${Math.round(maxH)}m`);
+    return { grid, gridW, gridH, minH, maxH, worldWidthMeters, worldHeightMeters };
+}
+
+function downsampleFloatGrid(grid, gridW, gridH, targetLong = 650) {
+    const aspect = gridH / Math.max(1, gridW);
+    const outW = aspect <= 1 ? targetLong : Math.max(16, Math.round(targetLong / aspect));
+    const outH = aspect <= 1 ? Math.max(16, Math.round(targetLong * aspect)) : targetLong;
+    if (gridW <= outW && gridH <= outH) {
+        return { grid, gridW, gridH };
+    }
+    const out = new Float32Array(outW * outH);
+    for (let y = 0; y < outH; y++) {
+        const sy = (y / Math.max(1, outH - 1)) * (gridH - 1);
+        const y0 = Math.floor(sy);
+        const y1 = Math.min(gridH - 1, y0 + 1);
+        const fy = sy - y0;
+        for (let x = 0; x < outW; x++) {
+            const sx = (x / Math.max(1, outW - 1)) * (gridW - 1);
+            const x0 = Math.floor(sx);
+            const x1 = Math.min(gridW - 1, x0 + 1);
+            const fx = sx - x0;
+            const h00 = grid[y0 * gridW + x0];
+            const h10 = grid[y0 * gridW + x1];
+            const h01 = grid[y1 * gridW + x0];
+            const h11 = grid[y1 * gridW + x1];
+            const top = h00 + (h10 - h00) * fx;
+            const bot = h01 + (h11 - h01) * fx;
+            out[y * outW + x] = top + (bot - top) * fy;
+        }
+    }
+    return { grid: out, gridW: outW, gridH: outH };
+}
+
+function ensureReliefContoursComputed() {
+    const data = appState.compiledData;
+    if (!data || data.mode !== 'relief' || !data.grid) return null;
+    if (data.contours) return data;
+
+    const ds = downsampleFloatGrid(data.grid, data.gridW, data.gridH, 650);
+    data.contourGridW = ds.gridW;
+    data.contourGridH = ds.gridH;
+    data.contours = computeMarchingSquaresContours(ds.grid, ds.gridW, ds.gridH, appState.contourStep || 50);
+    return data;
 }
 
 /**
@@ -2978,6 +3372,7 @@ async function runPosterGeneration(exportType = 'png') {
     const progressBar = document.getElementById('progress-bar-fill');
     const progressCount = document.getElementById('progress-count-label');
 
+    modal.dataset.loaderMode = appState.activeMode || 'vector';
     modal.classList.add('show');
     stepTitle.innerText = "Initialisation du Studio Topo Pro...";
     stepDetail.innerText = "Préparation des données géographiques et de la Bounding Box.";
@@ -3066,20 +3461,7 @@ async function runPosterGeneration(exportType = 'png') {
 
             await new Promise(r => setTimeout(r, 60));
 
-            // 1. Ombrage 3D optionnel sous les courbes
-            if (appState.showHillshade && layout !== 'pure' && theme.bg !== 'transparent') {
-                const hsCanvas = generateHillshadeCanvas(grid, gridW, gridH);
-                ctx.save();
-                ctx.beginPath();
-                ctx.rect(mapX, mapY, mapW, mapH);
-                ctx.clip();
-                ctx.globalAlpha = 0.26;
-                ctx.globalCompositeOperation = theme.isDark ? 'screen' : 'multiply';
-                ctx.drawImage(hsCanvas, mapX, mapY, mapW, mapH);
-                ctx.restore();
-            }
-
-            // 2. Calcul et tracé des isocontours
+            // 1. Calcul et trace des isocontours
             const contours = computeMarchingSquaresContours(grid, gridW, gridH, appState.contourStep);
             
             // 3. Détection et toponymie des sommets (Overpass + DEM)
@@ -3243,38 +3625,133 @@ async function runPosterGeneration(exportType = 'png') {
     }
 }
 
+function boxesOverlap(a, b) {
+    return !(a.x2 <= b.x1 || a.x1 >= b.x2 || a.y2 <= b.y1 || a.y1 >= b.y2);
+}
+
+function getFallbackTextMeasureCtx() {
+    if (typeof document === 'undefined') return null;
+    if (!getFallbackTextMeasureCtx._ctx) {
+        const c = document.createElement('canvas');
+        getFallbackTextMeasureCtx._ctx = c.getContext('2d');
+    }
+    return getFallbackTextMeasureCtx._ctx;
+}
+
+function findFreeToponymSlot({ px, py, markerR, textW, textH, pad, bounds, occupiedBoxes, preferVertical = false }) {
+    const markerBox = {
+        x1: px - markerR - 2,
+        y1: py - markerR - 2,
+        x2: px + markerR + 2,
+        y2: py + markerR + 2
+    };
+    if (occupiedBoxes.some(b => boxesOverlap(markerBox, b))) {
+        return null;
+    }
+
+    const offsetX = markerR + Math.max(4, pad);
+    const offsetY = markerR + Math.max(4, pad * 0.85);
+
+    const verticalCandidates = [
+        { textX: px, textY: py - offsetY, textAlign: 'center', textBaseline: 'bottom', x1: px - textW * 0.5, y1: py - offsetY - textH, x2: px + textW * 0.5, y2: py - offsetY },
+        { textX: px, textY: py + offsetY, textAlign: 'center', textBaseline: 'top', x1: px - textW * 0.5, y1: py + offsetY, x2: px + textW * 0.5, y2: py + offsetY + textH },
+        { textX: px + offsetX, textY: py, textAlign: 'left', textBaseline: 'middle', x1: px + offsetX, y1: py - textH * 0.5, x2: px + offsetX + textW, y2: py + textH * 0.5 },
+        { textX: px - offsetX, textY: py, textAlign: 'right', textBaseline: 'middle', x1: px - offsetX - textW, y1: py - textH * 0.5, x2: px - offsetX, y2: py + textH * 0.5 },
+        { textX: px + offsetX, textY: py - offsetY * 0.85, textAlign: 'left', textBaseline: 'bottom', x1: px + offsetX, y1: py - offsetY * 0.85 - textH, x2: px + offsetX + textW, y2: py - offsetY * 0.85 },
+        { textX: px - offsetX, textY: py - offsetY * 0.85, textAlign: 'right', textBaseline: 'bottom', x1: px - offsetX - textW, y1: py - offsetY * 0.85 - textH, x2: px - offsetX, y2: py - offsetY * 0.85 },
+        { textX: px + offsetX, textY: py + offsetY * 0.85, textAlign: 'left', textBaseline: 'top', x1: px + offsetX, y1: py + offsetY * 0.85, x2: px + offsetX + textW, y2: py + offsetY * 0.85 + textH },
+        { textX: px - offsetX, textY: py + offsetY * 0.85, textAlign: 'right', textBaseline: 'top', x1: px - offsetX - textW, y1: py + offsetY * 0.85, x2: px - offsetX, y2: py + offsetY * 0.85 + textH }
+    ];
+
+    const horizontalCandidates = [
+        verticalCandidates[2],
+        verticalCandidates[3],
+        verticalCandidates[0],
+        verticalCandidates[1],
+        verticalCandidates[4],
+        verticalCandidates[6],
+        verticalCandidates[5],
+        verticalCandidates[7]
+    ];
+
+    const candidates = preferVertical ? verticalCandidates : horizontalCandidates;
+    for (const c of candidates) {
+        const padded = {
+            x1: c.x1 - pad,
+            y1: c.y1 - pad * 0.65,
+            x2: c.x2 + pad,
+            y2: c.y2 + pad * 0.65
+        };
+        if (bounds) {
+            if (c.x1 < bounds.minX || c.x2 > bounds.maxX || c.y1 < bounds.minY || c.y2 > bounds.maxY) {
+                continue;
+            }
+        }
+        if (occupiedBoxes.some(b => boxesOverlap(padded, b))) {
+            continue;
+        }
+        occupiedBoxes.push(markerBox, padded);
+        return c;
+    }
+    return null;
+}
+
 /**
- * Dessine les sommets remarquables sur le Canvas (nom réel + altitude, dans le thème)
+ * Dessine les sommets remarquables sur le Canvas (nom réel + altitude, sans chevauchement)
  */
-function drawMountainPeaksOnCanvas(ctx, peaks, mapX, mapY, scaleX, scaleY, canvasW, theme, mapW = 0, mapH = 0) {
+function drawMountainPeaksOnCanvas(ctx, peaks, mapX, mapY, scaleX, scaleY, canvasW, theme, mapW = 0, mapH = 0, occupiedBoxes = [], customBounds = null) {
     if (!peaks || peaks.length === 0) return;
 
     ctx.save();
-    if (mapW > 0 && mapH > 0) {
+    if (!customBounds && mapW > 0 && mapH > 0) {
         ctx.beginPath();
         ctx.rect(mapX, mapY, mapW, mapH);
         ctx.clip();
     }
 
-    ctx.fillStyle = theme.peakColor || '#ffffff';
-    ctx.strokeStyle = theme.bg === 'transparent' ? 'rgba(0,0,0,0.85)' : theme.bg;
-    ctx.lineWidth = Math.max(2, Math.round(canvasW * 0.0012));
-
     const symbolSize = Math.max(6, Math.round(canvasW * 0.0052));
     const fontSize = Math.max(8.5, Math.round(canvasW * 0.0075));
-    ctx.font = `700 ${fontSize}px '${appState.fontFamily}', sans-serif`;
-    ctx.textAlign = 'center';
+    const pad = Math.max(4, Math.round(canvasW * 0.0028));
+    const bounds = customBounds || ((mapW > 0 && mapH > 0) ? { minX: mapX + 4, minY: mapY + 4, maxX: mapX + mapW - 4, maxY: mapY + mapH - 4 } : null);
 
-    for (const p of peaks) {
+    ctx.font = `700 ${fontSize}px '${appState.fontFamily}', sans-serif`;
+
+    const orderedPeaks = [...peaks].sort((a, b) => {
+        const aNamed = (a.name && a.name.trim() !== '') ? 1 : 0;
+        const bNamed = (b.name && b.name.trim() !== '') ? 1 : 0;
+        if (bNamed !== aNamed) return bNamed - aNamed;
+        return (b.alt || 0) - (a.alt || 0);
+    });
+
+    for (const p of orderedPeaks) {
         const px = mapX + p.gridX * scaleX;
         const py = mapY + p.gridY * scaleY;
 
-        // Masquer si le sommet sort du cadre de la carte
-        if (mapW > 0 && (px < mapX - 5 || px > mapX + mapW + 5 || py < mapY - 5 || py > mapY + mapH + 5)) {
+        if (bounds && (px < bounds.minX - 9 || px > bounds.maxX + 9 || py < bounds.minY - 9 || py > bounds.maxY + 9)) {
             continue;
         }
 
-        // Symbole triangle
+        const labelText = (p.name && p.name.trim() !== '')
+            ? `${p.name} · ${p.alt} m`.toUpperCase()
+            : `${p.alt} m`;
+        const textW = ctx.measureText(labelText).width;
+
+        const slot = findFreeToponymSlot({
+            px,
+            py,
+            markerR: symbolSize,
+            textW,
+            textH: fontSize * 1.15,
+            pad,
+            bounds,
+            occupiedBoxes,
+            preferVertical: true
+        });
+        if (!slot) continue;
+
+        ctx.strokeStyle = theme.bg === 'transparent' ? 'rgba(0,0,0,0.85)' : theme.bg;
+        ctx.lineWidth = Math.max(2, Math.round(canvasW * 0.0012));
+        ctx.fillStyle = theme.peakColor || '#ffffff';
         ctx.beginPath();
         ctx.moveTo(px, py - symbolSize);
         ctx.lineTo(px - symbolSize * 0.75, py + symbolSize * 0.5);
@@ -3283,45 +3760,40 @@ function drawMountainPeaksOnCanvas(ctx, peaks, mapX, mapY, scaleX, scaleY, canva
         ctx.stroke();
         ctx.fill();
 
-        // Texte : Vrai nom et altitude (ex: "MONT AIGUILLE · 2 087 m", ou "2 087 m" si anonyme)
-        const labelText = (p.name && p.name.trim() !== '') 
-            ? `${p.name} · ${p.alt} m`.toUpperCase() 
-            : `${p.alt} m`;
-
-        // Si le sommet est proche du bord superieur, placer le texte en dessous pour eviter le debordement
-        const isNearTop = mapH > 0 && (py - symbolSize - fontSize - 6 < mapY);
-        const textY = isNearTop ? (py + symbolSize + 4) : (py - symbolSize - 4);
-        ctx.textBaseline = isNearTop ? 'top' : 'bottom';
-
-        ctx.strokeStyle = theme.bg === 'transparent' ? 'rgba(0,0,0,0.85)' : theme.bg;
+        ctx.textAlign = slot.textAlign;
+        ctx.textBaseline = slot.textBaseline;
         ctx.lineWidth = Math.max(3, Math.round(canvasW * 0.002));
         ctx.lineJoin = 'round';
-        ctx.strokeText(labelText, px, textY);
+        ctx.strokeText(labelText, slot.textX, slot.textY);
         ctx.fillStyle = theme.peakColor || theme.textColor;
-        ctx.fillText(labelText, px, textY);
+        ctx.fillText(labelText, slot.textX, slot.textY);
     }
     ctx.restore();
 }
 
 /**
- * Dessine les villes & villages sur le Canvas (Vectoriel, dans le theme, sans debordement)
+ * Dessine les villes & villages sur le Canvas (Vectoriel, sans chevauchement)
  */
-function drawCitiesOnCanvas(ctx, cities, mapX, mapY, scaleX, scaleY, canvasW, theme, mapW = 0, mapH = 0) {
+function drawCitiesOnCanvas(ctx, cities, mapX, mapY, scaleX, scaleY, canvasW, theme, mapW = 0, mapH = 0, occupiedBoxes = [], customBounds = null) {
     if (!cities || cities.length === 0) return;
 
     ctx.save();
-    if (mapW > 0 && mapH > 0) {
+    if (!customBounds && mapW > 0 && mapH > 0) {
         ctx.beginPath();
         ctx.rect(mapX, mapY, mapW, mapH);
         ctx.clip();
     }
 
-    for (const c of cities) {
+    const pad = Math.max(4, Math.round(canvasW * 0.0028));
+    const bounds = customBounds || ((mapW > 0 && mapH > 0) ? { minX: mapX + 4, minY: mapY + 4, maxX: mapX + mapW - 4, maxY: mapY + mapH - 4 } : null);
+
+    const orderedCities = [...cities].sort((a, b) => ((b.score || 0) - (a.score || 0)) || ((b.population || 0) - (a.population || 0)));
+
+    for (const c of orderedCities) {
         const px = mapX + c.gridX * scaleX;
         const py = mapY + c.gridY * scaleY;
 
-        // Masquer si la ville sort du cadre de la carte
-        if (mapW > 0 && (px < mapX - 5 || px > mapX + mapW + 5 || py < mapY - 5 || py > mapY + mapH + 5)) {
+        if (bounds && (px < bounds.minX - 9 || px > bounds.maxX + 9 || py < bounds.minY - 9 || py > bounds.maxY + 9)) {
             continue;
         }
 
@@ -3331,7 +3803,23 @@ function drawCitiesOnCanvas(ctx, cities, mapX, mapY, scaleX, scaleY, canvasW, th
         const fontSize = Math.max(8, Math.round(canvasW * (isCity ? 0.0088 : isTown ? 0.0076 : 0.0068)));
         const fontWeight = isCity ? '700' : (isTown ? '600' : '500');
 
-        // 1. Point / Marqueur cartographique
+        ctx.font = `${fontWeight} ${fontSize}px '${appState.fontFamily}', sans-serif`;
+        const labelText = c.name.toUpperCase();
+        const textW = ctx.measureText(labelText).width;
+
+        const slot = findFreeToponymSlot({
+            px,
+            py,
+            markerR: dotRadius,
+            textW,
+            textH: fontSize * 1.15,
+            pad,
+            bounds,
+            occupiedBoxes,
+            preferVertical: false
+        });
+        if (!slot) continue;
+
         ctx.beginPath();
         ctx.arc(px, py, dotRadius, 0, Math.PI * 2);
         ctx.fillStyle = theme.textColor;
@@ -3341,27 +3829,15 @@ function drawCitiesOnCanvas(ctx, cities, mapX, mapY, scaleX, scaleY, canvasW, th
         ctx.lineWidth = Math.max(1.5, Math.round(canvasW * 0.001));
         ctx.stroke();
 
-        // 2. Nom de la ville
-        ctx.font = `${fontWeight} ${fontSize}px '${appState.fontFamily}', sans-serif`;
-        ctx.textBaseline = 'middle';
-
-        const labelText = c.name.toUpperCase();
-        const textOffset = Math.max(4, Math.round(canvasW * 0.0035));
-        const estimatedTextW = ctx.measureText(labelText).width;
-
-        // Si le nom depasse a droite du cadre, l'aligner a gauche du point pour rester a l'interieur
-        const isNearRight = mapW > 0 && (px + dotRadius + textOffset + estimatedTextW > mapX + mapW - 4);
-        const textX = isNearRight ? (px - dotRadius - textOffset) : (px + dotRadius + textOffset);
-        ctx.textAlign = isNearRight ? 'right' : 'left';
-
-        // Halo dans le theme pour garantir la lisibilite
+        ctx.textAlign = slot.textAlign;
+        ctx.textBaseline = slot.textBaseline;
         ctx.strokeStyle = theme.bg === 'transparent' ? 'rgba(0, 0, 0, 0.85)' : theme.bg;
         ctx.lineWidth = Math.max(3, Math.round(canvasW * 0.002));
         ctx.lineJoin = 'round';
-        ctx.strokeText(labelText, textX, py);
+        ctx.strokeText(labelText, slot.textX, slot.textY);
 
         ctx.fillStyle = theme.textColor;
-        ctx.fillText(labelText, textX, py);
+        ctx.fillText(labelText, slot.textX, slot.textY);
     }
     ctx.restore();
 }
@@ -3556,17 +4032,24 @@ function drawPosterArtCartouche(ctx, mapX, mapY, mapW, mapH, marginX, marginY, c
     }
 
     if (appState.showScaleNorth && appState.currentBBox) {
+        const bboxRef = (appState.compiledData && appState.compiledData.bbox) || appState.currentBBox;
         const lat = appState.currentCenter.lat;
-        const pt1 = L.latLng(lat, appState.currentBBox.west);
-        const pt2 = L.latLng(lat, appState.currentBBox.east);
-        const totalMeters = pt1.distanceTo(pt2);
+        let totalMeters;
+        if (bboxRef && bboxRef.uVec) {
+            totalMeters = Math.hypot(bboxRef.uVec.x, bboxRef.uVec.y) * 40075016.686 * Math.cos(lat * Math.PI / 180);
+        } else {
+            const pt1 = L.latLng(lat, bboxRef.west);
+            const pt2 = L.latLng(lat, bboxRef.east);
+            totalMeters = pt1.distanceTo(pt2);
+        }
         const metersPerPixel = totalMeters / mapW;
 
         drawGraphicalScaleBar(ctx, centerX, metaY, metersPerPixel, canvasW, theme, cartAreaH);
 
         const northSize = Math.max(10, Math.round(cartAreaH * 0.11));
         const northX = mapX + mapW - Math.round(mapW * 0.025);
-        drawMinimalNorthArrow(ctx, northX, metaY, northSize, theme);
+        const rotDeg = (bboxRef && bboxRef.rotationDeg) || 0;
+        drawMinimalNorthArrow(ctx, northX, metaY, northSize, theme, rotDeg);
     }
 }
 
@@ -3645,17 +4128,24 @@ function drawPosterFullbleedCartouche(ctx, mapX, mapY, mapW, mapH, cartoucheH, c
     }
 
     if (appState.showScaleNorth && appState.currentBBox) {
-        const centerLat = center ? center.lat : ((appState.currentBBox.north + appState.currentBBox.south) / 2);
-        const pt1 = L.latLng(centerLat, appState.currentBBox.west);
-        const pt2 = L.latLng(centerLat, appState.currentBBox.east);
-        const totalMeters = pt1.distanceTo(pt2);
+        const bboxRef = (appState.compiledData && appState.compiledData.bbox) || appState.currentBBox;
+        const centerLat = center ? center.lat : ((bboxRef.north + bboxRef.south) / 2);
+        let totalMeters;
+        if (bboxRef && bboxRef.uVec) {
+            totalMeters = Math.hypot(bboxRef.uVec.x, bboxRef.uVec.y) * 40075016.686 * Math.cos(centerLat * Math.PI / 180);
+        } else {
+            const pt1 = L.latLng(centerLat, bboxRef.west);
+            const pt2 = L.latLng(centerLat, bboxRef.east);
+            totalMeters = pt1.distanceTo(pt2);
+        }
         const metersPerPixel = totalMeters / canvasW;
 
         drawGraphicalScaleBar(ctx, centerX, metaY, metersPerPixel, canvasW, theme, cartAreaH);
 
         const northSize = Math.max(10, Math.round(cartAreaH * 0.11));
         const northX = canvasW - Math.round(canvasW * 0.045);
-        drawMinimalNorthArrow(ctx, northX, metaY, northSize, theme);
+        const rotDeg = (bboxRef && bboxRef.rotationDeg) || 0;
+        drawMinimalNorthArrow(ctx, northX, metaY, northSize, theme, rotDeg);
     }
 }
 
@@ -3767,8 +4257,12 @@ function drawGraphicalScaleBar(ctx, centerX, y, metersPerPixel, canvasW, theme, 
     ctx.restore();
 }
 
-function drawMinimalNorthArrow(ctx, x, y, size, theme) {
+function drawMinimalNorthArrow(ctx, x, y, size, theme, rotationDeg = 0) {
     ctx.save();
+    ctx.translate(x, y);
+    if (rotationDeg) {
+        ctx.rotate((-rotationDeg * Math.PI) / 180);
+    }
     ctx.fillStyle = theme.textColor;
     ctx.strokeStyle = theme.textColor;
     ctx.lineWidth = Math.max(1, Math.round(size * 0.06));
@@ -3777,22 +4271,22 @@ function drawMinimalNorthArrow(ctx, x, y, size, theme) {
     ctx.font = `700 ${nSize}px sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
-    ctx.fillText('N', x, y - Math.round(size * 0.35));
+    ctx.fillText('N', 0, -Math.round(size * 0.35));
 
     const arrowH = size;
     const halfW = Math.round(size * 0.32);
 
     ctx.beginPath();
-    ctx.moveTo(x, y - Math.round(arrowH * 0.3));
-    ctx.lineTo(x - halfW, y + Math.round(arrowH * 0.5));
-    ctx.lineTo(x, y + Math.round(arrowH * 0.25));
+    ctx.moveTo(0, -Math.round(arrowH * 0.3));
+    ctx.lineTo(-halfW, Math.round(arrowH * 0.5));
+    ctx.lineTo(0, Math.round(arrowH * 0.25));
     ctx.closePath();
     ctx.fill();
 
     ctx.beginPath();
-    ctx.moveTo(x, y - Math.round(arrowH * 0.3));
-    ctx.lineTo(x + halfW, y + Math.round(arrowH * 0.5));
-    ctx.lineTo(x, y + Math.round(arrowH * 0.25));
+    ctx.moveTo(0, -Math.round(arrowH * 0.3));
+    ctx.lineTo(halfW, Math.round(arrowH * 0.5));
+    ctx.lineTo(0, Math.round(arrowH * 0.25));
     ctx.closePath();
     ctx.stroke();
 
@@ -3966,8 +4460,25 @@ async function renderRasterTilesEngine(ctx, mapX, mapY, mapW, mapH, canvasW) {
 }
 
 function generatePureSVG(vectorData, mapW, mapH, mapX, mapY, canvasW, canvasH, colorsInput, fontInput) {
-    const isRaster = vectorData && vectorData.mode === 'raster';
-    const isRoads = vectorData && vectorData.mode === 'roads';
+    const mode = (vectorData && vectorData.mode) || 'vector';
+    const isRaster = mode === 'raster';
+    const isRoads = mode === 'roads';
+    const isRelief = mode === 'relief';
+    const isMix = mode === 'mix';
+
+    const svgHasRelief = !isRaster && vectorData && vectorData.grid && (isRelief || (isMix && vectorData.hasRelief && appState.showReliefLayer !== false));
+    const svgHasWater = !isRaster && vectorData && (isRoads || (isMix && vectorData.hasWater));
+    const svgHasRoads = !isRaster && vectorData && (isRoads || (isMix && vectorData.hasRoads));
+    const svgHasContours = !isRaster && vectorData && (
+        (!isRoads && !isRelief && !isMix) ||
+        (isMix && !!vectorData.hasContours) ||
+        ((isRelief || isMix) && !!appState.reliefShowContours)
+    );
+
+    if ((isRelief || isMix) && appState.reliefShowContours && (!vectorData.contours || vectorData.contours.length === 0)) {
+        ensureReliefContoursComputed();
+    }
+
     const contours = (vectorData && vectorData.contours) ? vectorData.contours : [];
     const peaks = (vectorData && vectorData.peaks) ? vectorData.peaks : [];
     const cities = (vectorData && vectorData.cities) ? vectorData.cities : [];
@@ -3994,7 +4505,6 @@ function generatePureSVG(vectorData, mapW, mapH, mapX, mapY, canvasW, canvasH, c
     const minorWidth = (Math.max(0.5, (colors.minorWidth !== undefined ? colors.minorWidth : 0.8) * scaleRatio)).toFixed(2);
     const majorWidth = (Math.max(1.2, (colors.majorWidth !== undefined ? colors.majorWidth : 1.8) * scaleRatio)).toFixed(2);
 
-    // Propriétés routes & fleuves
     const waterColor = colors.water || colors.waterFillColor || colors.waterColor || '#181F29';
     const waterFillColor = colors.water || colors.waterFillColor || colors.waterColor || '#181F29';
     const roadsMajorColor = colors.primary || colors.roadsMajorColor || '#E5C158';
@@ -4002,7 +4512,6 @@ function generatePureSVG(vectorData, mapW, mapH, mapX, mapY, canvasW, canvasH, c
     const waterWidth = (Math.max(1.0, (colors.waterWidth !== undefined ? colors.waterWidth : 2.8) * scaleRatio)).toFixed(2);
     const roadsMajorWidth = (Math.max(1.0, (colors.roadsMajorWidth !== undefined ? colors.roadsMajorWidth : 2.0) * scaleRatio)).toFixed(2);
     const roadsMinorWidth = (Math.max(0.4, (colors.roadsMinorWidth !== undefined ? colors.roadsMinorWidth : 0.8) * scaleRatio)).toFixed(2);
-    const motorwaysWidth = (Math.max(1.4, ((colors.roadsMajorWidth !== undefined ? colors.roadsMajorWidth : 2.0) * 1.35) * scaleRatio)).toFixed(2);
 
     let svg = `<?xml version="1.0" encoding="UTF-8"?>\n`;
     svg += `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${canvasW} ${canvasH}" width="${canvasW}" height="${canvasH}">\n`;
@@ -4014,159 +4523,107 @@ function generatePureSVG(vectorData, mapW, mapH, mapX, mapY, canvasW, canvasH, c
     svg += `      <rect x="0" y="0" width="${mapW}" height="${mapH}"/>\n`;
     svg += `    </clipPath>\n`;
     svg += `  </defs>\n`;
-    
-    // Fond 1 : Fond global de l'affiche
+
     if (!isTransparent) {
         svg += `  <rect id="fond-affiche" width="${canvasW}" height="${canvasH}" fill="${escapeXmlAttr(bgColor)}"/>\n`;
     }
-
-    // Fond 2 : Fond de la carte sous les lignes (si dissocie ou couleur differente)
     if (!isMapTransparent && (mapBgColor !== bgColor || isTransparent)) {
         svg += `  <rect id="fond-lignes" x="${mapX}" y="${mapY}" width="${mapW}" height="${mapH}" fill="${escapeXmlAttr(mapBgColor)}"/>\n`;
     }
 
+    const cover = getCoverDrawRect(mapX, mapY, mapW, mapH, vectorData, format);
+    const drawW = cover.drawW;
+    const drawH = cover.drawH;
+    const coverOffX = cover.drawX - mapX;
+    const coverOffY = cover.drawY - mapY;
+
     svg += `  <g id="zone-carte" transform="translate(${mapX}, ${mapY})" clip-path="url(#map-frame-clip)">\n`;
+    svg += `    <g id="map-cover-viewport" transform="translate(${coverOffX.toFixed(2)}, ${coverOffY.toFixed(2)})">\n`;
 
     if (isRaster && vectorData.rasterCanvas) {
-        // Mode Dalles Raster : integration de la carte haute definition
         const rasterDataUrl = vectorData.rasterCanvas.toDataURL('image/jpeg', 0.92);
-        svg += `    <image href="${rasterDataUrl}" x="0" y="0" width="${mapW}" height="${mapH}" preserveAspectRatio="none"/>\n`;
-    } else if (isRoads) {
-        // Mode Routes & Fleuves : Tracés vectoriels purs (Esthétique Urbaine & Nuit Éclairée)
-        const isDarkBg = isColorDark(mapBgColor);
-
-        // 1. Cours d'eau linéaires (Affluents, ruisseaux, canaux) — tracés en premier sous les grands fleuves
-        if (appState.showWaterways && vectorData.waterways && vectorData.waterways.length > 0) {
-            const streamStroke = waterColor || waterFillColor;
-            svg += `    <g id="fleuves-cours-deau" fill="none" stroke="${escapeXmlAttr(streamStroke)}" stroke-width="${(waterWidth * 0.85).toFixed(2)}" opacity="0.85" stroke-linecap="round" stroke-linejoin="round">\n`;
-            for (const way of vectorData.waterways) {
-                if (!way.points || way.points.length < 2) continue;
-                let d = '';
-                for (let i = 0; i < way.points.length; i++) {
-                    const pt = way.points[i];
-                    const sx = (pt.x * mapW).toFixed(1);
-                    const sy = (pt.y * mapH).toFixed(1);
-                    d += (i === 0 ? `M ${sx} ${sy}` : ` L ${sx} ${sy}`);
-                }
-                svg += `      <path d="${d}"/>\n`;
-            }
-            svg += `    </g>\n`;
-        }
-
-        // 2. Surfaces en eau (Mers, Lacs, Fleuves larges, Bassins) — la vraie forme sculpturale des fleuves
-        if (appState.showWaterBodies && vectorData.waterBodies && vectorData.waterBodies.length > 0) {
-            const waterStroke = (waterColor && waterColor !== 'transparent' && waterColor !== waterFillColor) ? waterColor : waterFillColor;
-            const waterBorderWidth = (waterColor === waterFillColor) ? '0.8' : (waterWidth * 0.4).toFixed(2);
-            svg += `    <g id="surfaces-aquatiques" fill="${escapeXmlAttr(waterFillColor)}" stroke="${escapeXmlAttr(waterStroke)}" stroke-width="${waterBorderWidth}" stroke-linejoin="round">\n`;
-            for (const body of vectorData.waterBodies) {
-                if (!body.points || body.points.length < 3) continue;
-                let d = '';
-                for (let i = 0; i < body.points.length; i++) {
-                    const pt = body.points[i];
-                    const sx = (pt.x * mapW).toFixed(1);
-                    const sy = (pt.y * mapH).toFixed(1);
-                    d += (i === 0 ? `M ${sx} ${sy}` : ` L ${sx} ${sy}`);
-                }
-                d += ' Z';
-                svg += `      <path d="${d}"/>\n`;
-            }
-            svg += `    </g>\n`;
-        }
-
-        // 3. Rues secondaires & locales (Maillage urbain délicat / Tapis de lumière nocturne)
-        if (appState.showRoadsMinor && vectorData.roadsMinor && vectorData.roadsMinor.length > 0) {
-            const mWidth = (roadsMinorWidth * 0.75).toFixed(2);
-            svg += `    <g id="rues-secondaires" fill="none" stroke="${escapeXmlAttr(roadsMinorColor)}" stroke-width="${mWidth}" opacity="0.90" stroke-linecap="round" stroke-linejoin="round">\n`;
-            for (const way of vectorData.roadsMinor) {
-                if (!way.points || way.points.length < 2) continue;
-                let d = '';
-                for (let i = 0; i < way.points.length; i++) {
-                    const pt = way.points[i];
-                    const sx = (pt.x * mapW).toFixed(1);
-                    const sy = (pt.y * mapH).toFixed(1);
-                    d += (i === 0 ? `M ${sx} ${sy}` : ` L ${sx} ${sy}`);
-                }
-                svg += `      <path d="${d}"/>\n`;
-            }
-            svg += `    </g>\n`;
-        }
-
-        // 4. Routes principales & boulevards (Lignes dorées éclatantes)
-        if (appState.showRoadsMajor && vectorData.roadsMajor && vectorData.roadsMajor.length > 0) {
-            svg += `    <g id="routes-principales" fill="none" stroke="${escapeXmlAttr(roadsMajorColor)}" stroke-width="${roadsMajorWidth}" opacity="0.90" stroke-linecap="round" stroke-linejoin="round">\n`;
-            for (const way of vectorData.roadsMajor) {
-                if (!way.points || way.points.length < 2) continue;
-                let d = '';
-                for (let i = 0; i < way.points.length; i++) {
-                    const pt = way.points[i];
-                    const sx = (pt.x * mapW).toFixed(1);
-                    const sy = (pt.y * mapH).toFixed(1);
-                    d += (i === 0 ? `M ${sx} ${sy}` : ` L ${sx} ${sy}`);
-                }
-                svg += `      <path d="${d}"/>\n`;
-            }
-            svg += `    </g>\n`;
-        }
-
-        // 5. Autoroutes & voies express (Axes majeurs incandescents)
-        if (appState.showMotorways && vectorData.motorways && vectorData.motorways.length > 0) {
-            const hwWidth = (roadsMajorWidth * 1.45).toFixed(2);
-            svg += `    <g id="autoroutes-voies-rapides" fill="none" stroke="${escapeXmlAttr(roadsMajorColor)}" stroke-width="${hwWidth}" opacity="1.0" stroke-linecap="round" stroke-linejoin="round">\n`;
-            for (const way of vectorData.motorways) {
-                if (!way.points || way.points.length < 2) continue;
-                let d = '';
-                for (let i = 0; i < way.points.length; i++) {
-                    const pt = way.points[i];
-                    const sx = (pt.x * mapW).toFixed(1);
-                    const sy = (pt.y * mapH).toFixed(1);
-                    d += (i === 0 ? `M ${sx} ${sy}` : ` L ${sx} ${sy}`);
-                }
-                svg += `      <path d="${d}"/>\n`;
-            }
-            svg += `    </g>\n`;
-        }
-
-        // 6. Villes & communes
-        if (appState.showLabels && cities.length > 0) {
-            const scaleX = mapW / 1000;
-            const scaleY = mapH / 1000;
-            svg += `    <g id="villes-communes" fill="${escapeXmlAttr(citiesColor)}">\n`;
-            for (const c of cities) {
-                if (!c || isNaN(c.gridX) || isNaN(c.gridY)) continue;
-                const px = c.gridX * scaleX;
-                const py = c.gridY * scaleY;
-                if (px < -5 || px > mapW + 5 || py < -5 || py > mapH + 5) continue;
-                const isCity = c.type === 'city';
-                const isTown = c.type === 'town';
-                const dotR = isCity ? 3.5 : (isTown ? 2.5 : 2);
-                const fSize = isCity ? Math.round(canvasW * 0.0088) : Math.round(canvasW * 0.0074);
-                const fWeight = isCity ? '700' : '600';
-                const cityName = (c.name || '').toUpperCase();
-                if (!cityName) continue;
-
-                const isNearRight = (px + dotR + 80 > mapW);
-                const textAnchor = isNearRight ? 'end' : 'start';
-                const textX = isNearRight ? (px - dotR - 5).toFixed(1) : (px + dotR + 5).toFixed(1);
-
-                svg += `      <circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="${dotR}"/>\n`;
-                svg += `      <text x="${textX}" y="${py.toFixed(1)}" font-size="${fSize}" font-weight="${fWeight}" text-anchor="${textAnchor}" dominant-baseline="central">${escapeXmlText(cityName)}</text>\n`;
-            }
-            svg += `    </g>\n`;
-        }
+        svg += `      <image href="${rasterDataUrl}" x="0" y="0" width="${drawW.toFixed(2)}" height="${drawH.toFixed(2)}" preserveAspectRatio="none"/>\n`;
     } else {
-        // Mode Vectoriel : Courbes de niveau, cotes, villes et sommets
-        const scaleX = mapW / Math.max(1, gridW - 1);
-        const scaleY = mapH / Math.max(1, gridH - 1);
+        // 1. Couche Relief Ombré GPU (Modes Relief ou Mix)
+        if (svgHasRelief) {
+            const renderer = getReliefRenderer();
+            if (renderer && vectorData.grid) {
+                if (renderer._lastElevationPayload !== vectorData) {
+                    renderer.setElevationData(vectorData);
+                }
+                const svgScale = Math.min(1, 2200 / Math.max(1, drawW, drawH));
+                const rw = Math.max(1, Math.round(drawW * svgScale));
+                const rh = Math.max(1, Math.round(drawH * svgScale));
+                const tmpCanvas = document.createElement('canvas');
+                tmpCanvas.width = rw;
+                tmpCanvas.height = rh;
+                const tmpCtx = tmpCanvas.getContext('2d');
+                const rotDeg = (vectorData.bbox && vectorData.bbox.rotationDeg) || 0;
+                const effectiveAzimuth = (((appState.relief.azimuth || 315) - rotDeg) % 360 + 360) % 360;
+                const effectiveAlphaMode = (isMapTransparent && appState.relief.alphaMode === 0) ? 1 : appState.relief.alphaMode;
+                renderer.renderToCanvas2D(tmpCtx, 0, 0, rw, rh, {
+                    ...appState.relief,
+                    azimuth: effectiveAzimuth,
+                    alphaMode: effectiveAlphaMode,
+                    shadowSteps: 72
+                });
+                const reliefDataUrl = tmpCanvas.toDataURL('image/png');
+                svg += `      <image id="relief-ombre-gpu" href="${reliefDataUrl}" x="0" y="0" width="${drawW.toFixed(2)}" height="${drawH.toFixed(2)}" preserveAspectRatio="none"/>\n`;
+            }
+        }
 
-        const multiplier = appState.majorMultiplier !== undefined ? appState.majorMultiplier : 4;
-        const step = appState.contourStep || 50;
+        // 2. Hydrographie (Fleuves, rivières, lacs, mers)
+        if (svgHasWater) {
+            if (appState.showWaterways && vectorData.waterways && vectorData.waterways.length > 0) {
+                const streamStroke = waterColor || waterFillColor;
+                svg += `      <g id="fleuves-cours-deau" fill="none" stroke="${escapeXmlAttr(streamStroke)}" stroke-width="${(waterWidth * 0.85).toFixed(2)}" opacity="0.88" stroke-linecap="round" stroke-linejoin="round">\n`;
+                for (const way of vectorData.waterways) {
+                    if (!way.points || way.points.length < 2) continue;
+                    let d = '';
+                    for (let i = 0; i < way.points.length; i++) {
+                        const pt = way.points[i];
+                        const sx = (pt.x * drawW).toFixed(1);
+                        const sy = (pt.y * drawH).toFixed(1);
+                        d += (i === 0 ? `M ${sx} ${sy}` : ` L ${sx} ${sy}`);
+                    }
+                    svg += `        <path d="${d}"/>\n`;
+                }
+                svg += `      </g>\n`;
+            }
+            if (appState.showWaterBodies && vectorData.waterBodies && vectorData.waterBodies.length > 0) {
+                const waterStroke = (waterColor && waterColor !== 'transparent' && waterColor !== waterFillColor) ? waterColor : waterFillColor;
+                const waterBorderWidth = (waterColor === waterFillColor) ? '0.8' : (waterWidth * 0.4).toFixed(2);
+                svg += `      <g id="surfaces-aquatiques" fill="${escapeXmlAttr(waterFillColor)}" stroke="${escapeXmlAttr(waterStroke)}" stroke-width="${waterBorderWidth}" stroke-linejoin="round">\n`;
+                for (const body of vectorData.waterBodies) {
+                    if (!body.points || body.points.length < 3) continue;
+                    let d = '';
+                    for (let i = 0; i < body.points.length; i++) {
+                        const pt = body.points[i];
+                        const sx = (pt.x * drawW).toFixed(1);
+                        const sy = (pt.y * drawH).toFixed(1);
+                        d += (i === 0 ? `M ${sx} ${sy}` : ` L ${sx} ${sy}`);
+                    }
+                    d += ' Z';
+                    svg += `        <path d="${d}"/>\n`;
+                }
+                svg += `      </g>\n`;
+            }
+        }
 
-        if (contours && contours.length > 0) {
-            // Courbes secondaires
-            if (appState.showContours) {
-                svg += `    <g id="courbes-secondaires" fill="none" stroke="${escapeXmlAttr(minorColor)}" stroke-width="${minorWidth}" stroke-linecap="round" stroke-linejoin="round" opacity="0.90">\n`;
+        // 3. Courbes de niveau topographiques & cotes d'altitudes
+        if (svgHasContours && contours.length > 0) {
+            const cScaleX = drawW / Math.max(1, (vectorData.contourGridW || gridW) - 1);
+            const cScaleY = drawH / Math.max(1, (vectorData.contourGridH || gridH) - 1);
+            const multiplier = appState.majorMultiplier !== undefined ? appState.majorMultiplier : 4;
+            const step = appState.contourStep || 50;
+            const isLightOverlay = isRelief || (isMix && !vectorData.hasContours);
+
+            if (isLightOverlay || appState.showContours) {
+                const secOpacity = isLightOverlay ? '0.42' : '0.90';
+                const secStroke = isLightOverlay ? majorColor : minorColor;
+                svg += `      <g id="courbes-secondaires" fill="none" stroke="${escapeXmlAttr(secStroke)}" stroke-width="${minorWidth}" stroke-linecap="round" stroke-linejoin="round" opacity="${secOpacity}">\n`;
                 for (const c of contours) {
-                    if (!isContourMajor(c, step, multiplier)) {
+                    if (isLightOverlay || !isContourMajor(c, step, multiplier)) {
                         for (const polyline of (c.polylines || [])) {
                             const smoothed = smoothPolyline(polyline, appState.smoothingLevel);
                             if (!smoothed || smoothed.length < 2) continue;
@@ -4174,22 +4631,20 @@ function generatePureSVG(vectorData, mapW, mapH, mapX, mapY, canvasW, canvasH, c
                             for (let i = 0; i < smoothed.length; i++) {
                                 const pt = smoothed[i];
                                 if (!pt || isNaN(pt[0]) || isNaN(pt[1])) continue;
-                                const sx = (pt[0] * scaleX).toFixed(1);
-                                const sy = (pt[1] * scaleY).toFixed(1);
+                                const sx = (pt[0] * cScaleX).toFixed(1);
+                                const sy = (pt[1] * cScaleY).toFixed(1);
                                 d += (d === '' ? `M ${sx} ${sy}` : ` L ${sx} ${sy}`);
                             }
-                            if (d.length > 0) {
-                                svg += `      <path d="${d}"/>\n`;
-                            }
+                            if (d.length > 0) svg += `        <path d="${d}"/>\n`;
                         }
                     }
                 }
-                svg += `    </g>\n`;
+                svg += `      </g>\n`;
             }
 
-            // Courbes maitresses (renforcees)
-            if (appState.showMajorContours) {
-                svg += `    <g id="courbes-maitresses" fill="none" stroke="${escapeXmlAttr(majorColor)}" stroke-width="${majorWidth}" stroke-linecap="round" stroke-linejoin="round">\n`;
+            if (isLightOverlay || appState.showMajorContours) {
+                const majOpacity = isLightOverlay ? '0.68' : '1.0';
+                svg += `      <g id="courbes-maitresses" fill="none" stroke="${escapeXmlAttr(majorColor)}" stroke-width="${majorWidth}" stroke-linecap="round" stroke-linejoin="round" opacity="${majOpacity}">\n`;
                 for (const c of contours) {
                     if (isContourMajor(c, step, multiplier)) {
                         for (const polyline of (c.polylines || [])) {
@@ -4199,46 +4654,148 @@ function generatePureSVG(vectorData, mapW, mapH, mapX, mapY, canvasW, canvasH, c
                             for (let i = 0; i < smoothed.length; i++) {
                                 const pt = smoothed[i];
                                 if (!pt || isNaN(pt[0]) || isNaN(pt[1])) continue;
-                                const sx = (pt[0] * scaleX).toFixed(1);
-                                const sy = (pt[1] * scaleY).toFixed(1);
+                                const sx = (pt[0] * cScaleX).toFixed(1);
+                                const sy = (pt[1] * cScaleY).toFixed(1);
                                 d += (d === '' ? `M ${sx} ${sy}` : ` L ${sx} ${sy}`);
                             }
-                            if (d.length > 0) {
-                                svg += `      <path d="${d}"/>\n`;
-                            }
+                            if (d.length > 0) svg += `        <path d="${d}"/>\n`;
                         }
                     }
                 }
-                svg += `    </g>\n`;
+                svg += `      </g>\n`;
             }
-        }
 
-        // Graduations d'altitudes sur les courbes maitresses dans le SVG
-        if (appState.showContourLabels && contourLabels.length > 0) {
-            const labelSize = Math.max(8, Math.round(canvasW * 0.0062));
-            svg += `    <g id="graduations-altitudes" fill="${escapeXmlAttr(majorColor)}" font-weight="600" font-size="${labelSize}" text-anchor="middle">\n`;
-            for (const l of contourLabels) {
-                if (!l || isNaN(l.angle)) continue;
-                const deg = ((l.angle || 0) * 180 / Math.PI).toFixed(1);
-                const rx = (l.gridX !== undefined ? (l.gridX * scaleX) : (l.x - mapX)).toFixed(1);
-                const ry = (l.gridY !== undefined ? (l.gridY * scaleY) : (l.y - mapY)).toFixed(1);
-                if (parseFloat(rx) < -5 || parseFloat(rx) > mapW + 5 || parseFloat(ry) < -5 || parseFloat(ry) > mapH + 5) continue;
-                if (!isTransparent) {
-                    svg += `      <rect x="${(parseFloat(rx) - 20).toFixed(1)}" y="${(parseFloat(ry) - 8).toFixed(1)}" width="40" height="16" fill="${escapeXmlAttr(bgColor)}" transform="rotate(${deg}, ${rx}, ${ry})"/>\n`;
+            if (appState.showContourLabels && contourLabels.length > 0 && !isLightOverlay) {
+                const labelSize = Math.max(8, Math.round(canvasW * 0.0062));
+                svg += `      <g id="graduations-altitudes" fill="${escapeXmlAttr(majorColor)}" font-weight="600" font-size="${labelSize}" text-anchor="middle">\n`;
+                for (const l of contourLabels) {
+                    if (!l || isNaN(l.angle)) continue;
+                    const deg = ((l.angle || 0) * 180 / Math.PI).toFixed(1);
+                    const rx = (l.gridX !== undefined ? (l.gridX * cScaleX) : (l.x - mapX)).toFixed(1);
+                    const ry = (l.gridY !== undefined ? (l.gridY * cScaleY) : (l.y - mapY)).toFixed(1);
+                    if (parseFloat(rx) < -coverOffX - 5 || parseFloat(rx) > -coverOffX + mapW + 5 || parseFloat(ry) < -coverOffY - 5 || parseFloat(ry) > -coverOffY + mapH + 5) continue;
+                    if (!isTransparent && !svgHasRelief) {
+                        svg += `        <rect x="${(parseFloat(rx) - 20).toFixed(1)}" y="${(parseFloat(ry) - 8).toFixed(1)}" width="40" height="16" fill="${escapeXmlAttr(bgColor)}" transform="rotate(${deg}, ${rx}, ${ry})"/>\n`;
+                    }
+                    svg += `        <text x="${rx}" y="${(parseFloat(ry) + 3).toFixed(1)}" transform="rotate(${deg}, ${rx}, ${ry})">${escapeXmlText(l.altText || '')}</text>\n`;
                 }
-                svg += `      <text x="${rx}" y="${(parseFloat(ry) + 3).toFixed(1)}" transform="rotate(${deg}, ${rx}, ${ry})">${escapeXmlText(l.altText || '')}</text>\n`;
+                svg += `      </g>\n`;
             }
-            svg += `    </g>\n`;
         }
 
-        // Villes & Communes dans le SVG (avec masque bord droit)
-        if (appState.showLabels && cities.length > 0) {
-            svg += `    <g id="villes-communes" fill="${escapeXmlAttr(citiesColor)}">\n`;
-            for (const c of cities) {
+        // 4. Réseau routier (Modes Routes & Mix)
+        if (svgHasRoads) {
+            if (appState.showRoadsMinor && vectorData.roadsMinor && vectorData.roadsMinor.length > 0) {
+                const mWidth = (roadsMinorWidth * 0.75).toFixed(2);
+                svg += `      <g id="rues-secondaires" fill="none" stroke="${escapeXmlAttr(roadsMinorColor)}" stroke-width="${mWidth}" opacity="0.90" stroke-linecap="round" stroke-linejoin="round">\n`;
+                for (const way of vectorData.roadsMinor) {
+                    if (!way.points || way.points.length < 2) continue;
+                    let d = '';
+                    for (let i = 0; i < way.points.length; i++) {
+                        const pt = way.points[i];
+                        const sx = (pt.x * drawW).toFixed(1);
+                        const sy = (pt.y * drawH).toFixed(1);
+                        d += (i === 0 ? `M ${sx} ${sy}` : ` L ${sx} ${sy}`);
+                    }
+                    svg += `        <path d="${d}"/>\n`;
+                }
+                svg += `      </g>\n`;
+            }
+            if (appState.showRoadsMajor && vectorData.roadsMajor && vectorData.roadsMajor.length > 0) {
+                svg += `      <g id="routes-principales" fill="none" stroke="${escapeXmlAttr(roadsMajorColor)}" stroke-width="${roadsMajorWidth}" opacity="0.90" stroke-linecap="round" stroke-linejoin="round">\n`;
+                for (const way of vectorData.roadsMajor) {
+                    if (!way.points || way.points.length < 2) continue;
+                    let d = '';
+                    for (let i = 0; i < way.points.length; i++) {
+                        const pt = way.points[i];
+                        const sx = (pt.x * drawW).toFixed(1);
+                        const sy = (pt.y * drawH).toFixed(1);
+                        d += (i === 0 ? `M ${sx} ${sy}` : ` L ${sx} ${sy}`);
+                    }
+                    svg += `        <path d="${d}"/>\n`;
+                }
+                svg += `      </g>\n`;
+            }
+            if (appState.showMotorways && vectorData.motorways && vectorData.motorways.length > 0) {
+                const hwWidth = (roadsMajorWidth * 1.45).toFixed(2);
+                svg += `      <g id="autoroutes-voies-rapides" fill="none" stroke="${escapeXmlAttr(roadsMajorColor)}" stroke-width="${hwWidth}" opacity="1.0" stroke-linecap="round" stroke-linejoin="round">\n`;
+                for (const way of vectorData.motorways) {
+                    if (!way.points || way.points.length < 2) continue;
+                    let d = '';
+                    for (let i = 0; i < way.points.length; i++) {
+                        const pt = way.points[i];
+                        const sx = (pt.x * drawW).toFixed(1);
+                        const sy = (pt.y * drawH).toFixed(1);
+                        d += (i === 0 ? `M ${sx} ${sy}` : ` L ${sx} ${sy}`);
+                    }
+                    svg += `        <path d="${d}"/>\n`;
+                }
+                svg += `      </g>\n`;
+            }
+        }
+
+        const svgOccupiedBoxes = [];
+        const svgMeasureCtx = getFallbackTextMeasureCtx();
+        const svgBounds = { minX: -coverOffX + 4, minY: -coverOffY + 4, maxX: -coverOffX + mapW - 4, maxY: -coverOffY + mapH - 4 };
+        const svgPad = Math.max(4, Math.round(canvasW * 0.0028));
+        const alignToAnchor = (a) => a === 'center' ? 'middle' : (a === 'right' ? 'end' : 'start');
+        const baselineToDom = (b) => b === 'bottom' ? 'text-after-edge' : (b === 'top' ? 'text-before-edge' : 'central');
+
+        // 5. Sommets & Pics (prioritaires en relief)
+        if (appState.showPeaks && peaks.length > 0 && vectorData.grid) {
+            const scaleX = drawW / Math.max(1, gridW - 1);
+            const scaleY = drawH / Math.max(1, gridH - 1);
+            const peakFontSize = Math.max(9, Math.round(canvasW * 0.0075));
+            const orderedPeaks = [...peaks].sort((a, b) => {
+                const aNamed = (a.name && a.name.trim() !== '') ? 1 : 0;
+                const bNamed = (b.name && b.name.trim() !== '') ? 1 : 0;
+                if (bNamed !== aNamed) return bNamed - aNamed;
+                return (b.alt || 0) - (a.alt || 0);
+            });
+            svg += `      <g id="sommets" fill="${escapeXmlAttr(peaksColor)}" font-weight="700" font-size="${peakFontSize}">\n`;
+            for (const p of orderedPeaks) {
+                if (!p || isNaN(p.gridX) || isNaN(p.gridY)) continue;
+                const px = p.gridX * scaleX;
+                const py = p.gridY * scaleY;
+                if (px < svgBounds.minX - 5 || px > svgBounds.maxX + 5 || py < svgBounds.minY - 5 || py > svgBounds.maxY + 5) continue;
+                const name = (p.name || '').trim();
+                const alt = p.alt ? Math.round(p.alt) : 0;
+                const labelText = name !== '' ? `${name} · ${alt} m`.toUpperCase() : `${alt} m`;
+                let textW = labelText.length * peakFontSize * 0.62;
+                if (svgMeasureCtx) {
+                    svgMeasureCtx.font = `700 ${peakFontSize}px '${font}', sans-serif`;
+                    textW = svgMeasureCtx.measureText(labelText).width;
+                }
+                const slot = findFreeToponymSlot({
+                    px,
+                    py,
+                    markerR: 7,
+                    textW,
+                    textH: peakFontSize * 1.15,
+                    pad: svgPad,
+                    bounds: svgBounds,
+                    occupiedBoxes: svgOccupiedBoxes,
+                    preferVertical: true
+                });
+                if (!slot) continue;
+                svg += `        <polygon points="${px.toFixed(1)},${(py - 7).toFixed(1)} ${(px - 5).toFixed(1)},${(py + 4).toFixed(1)} ${(px + 5).toFixed(1)},${(py + 4).toFixed(1)}"/>\n`;
+                svg += `        <text x="${slot.textX.toFixed(1)}" y="${slot.textY.toFixed(1)}" text-anchor="${alignToAnchor(slot.textAlign)}" dominant-baseline="${baselineToDom(slot.textBaseline)}">${escapeXmlText(labelText)}</text>\n`;
+            }
+            svg += `      </g>\n`;
+        }
+
+        // 6. Villes & Communes
+        const filteredSvgCities = getFilteredCities(cities);
+        if (appState.showLabels && appState.layoutMode !== 'pure' && filteredSvgCities.length > 0) {
+            const cityScaleX = drawW / (vectorData.gridW ? Math.max(1, gridW - 1) : 1000);
+            const cityScaleY = drawH / (vectorData.gridH ? Math.max(1, gridH - 1) : 1000);
+            const orderedCities = [...filteredSvgCities].sort((a, b) => ((b.score || 0) - (a.score || 0)) || ((b.population || 0) - (a.population || 0)));
+            svg += `      <g id="villes-communes" fill="${escapeXmlAttr(citiesColor)}">\n`;
+            for (const c of orderedCities) {
                 if (!c || isNaN(c.gridX) || isNaN(c.gridY)) continue;
-                const px = c.gridX * scaleX;
-                const py = c.gridY * scaleY;
-                if (px < -5 || px > mapW + 5 || py < -5 || py > mapH + 5) continue;
+                const px = c.gridX * cityScaleX;
+                const py = c.gridY * cityScaleY;
+                if (px < svgBounds.minX - 5 || px > svgBounds.maxX + 5 || py < svgBounds.minY - 5 || py > svgBounds.maxY + 5) continue;
                 const isCity = c.type === 'city';
                 const isTown = c.type === 'town';
                 const dotR = isCity ? 3.5 : (isTown ? 2.5 : 2);
@@ -4246,46 +4803,37 @@ function generatePureSVG(vectorData, mapW, mapH, mapX, mapY, canvasW, canvasH, c
                 const fWeight = isCity ? '700' : '600';
                 const cityName = (c.name || '').toUpperCase();
                 if (!cityName) continue;
-
-                const isNearRight = (px + dotR + 80 > mapW);
-                const textAnchor = isNearRight ? 'end' : 'start';
-                const textX = isNearRight ? (px - dotR - 5).toFixed(1) : (px + dotR + 5).toFixed(1);
-
-                svg += `      <circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="${dotR}"/>\n`;
-                svg += `      <text x="${textX}" y="${py.toFixed(1)}" font-size="${fSize}" font-weight="${fWeight}" text-anchor="${textAnchor}" dominant-baseline="central">${escapeXmlText(cityName)}</text>\n`;
+                let textW = cityName.length * fSize * 0.62;
+                if (svgMeasureCtx) {
+                    svgMeasureCtx.font = `${fWeight} ${fSize}px '${font}', sans-serif`;
+                    textW = svgMeasureCtx.measureText(cityName).width;
+                }
+                const slot = findFreeToponymSlot({
+                    px,
+                    py,
+                    markerR: dotR,
+                    textW,
+                    textH: fSize * 1.15,
+                    pad: svgPad,
+                    bounds: svgBounds,
+                    occupiedBoxes: svgOccupiedBoxes,
+                    preferVertical: false
+                });
+                if (!slot) continue;
+                svg += `        <circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="${dotR}"/>\n`;
+                svg += `        <text x="${slot.textX.toFixed(1)}" y="${slot.textY.toFixed(1)}" font-size="${fSize}" font-weight="${fWeight}" text-anchor="${alignToAnchor(slot.textAlign)}" dominant-baseline="${baselineToDom(slot.textBaseline)}">${escapeXmlText(cityName)}</text>\n`;
             }
-            svg += `    </g>\n`;
-        }
-
-        // Sommets et pics dans le SVG (avec masque bord haut)
-        if (appState.showPeaks && peaks.length > 0) {
-            const peakFontSize = Math.max(9, Math.round(canvasW * 0.0075));
-            svg += `    <g id="sommets" fill="${escapeXmlAttr(peaksColor)}" font-weight="700" font-size="${peakFontSize}" text-anchor="middle">\n`;
-            for (const p of peaks) {
-                if (!p || isNaN(p.gridX) || isNaN(p.gridY)) continue;
-                const px = p.gridX * scaleX;
-                const py = p.gridY * scaleY;
-                if (px < -5 || px > mapW + 5 || py < -5 || py > mapH + 5) continue;
-                const name = (p.name || '').trim();
-                const alt = p.alt ? Math.round(p.alt) : 0;
-                const labelText = name !== '' ? `${name} · ${alt} m`.toUpperCase() : `${alt} m`;
-
-                const isNearTop = (py - 16 < 0);
-                const textY = isNearTop ? (py + 16).toFixed(1) : (py - 10).toFixed(1);
-
-                svg += `      <polygon points="${px.toFixed(1)},${(py - 7).toFixed(1)} ${(px - 5).toFixed(1)},${(py + 4).toFixed(1)} ${(px + 5).toFixed(1)},${(py + 4).toFixed(1)}"/>\n`;
-                svg += `      <text x="${px.toFixed(1)}" y="${textY}">${escapeXmlText(labelText)}</text>\n`;
-            }
-            svg += `    </g>\n`;
+            svg += `      </g>\n`;
         }
     }
 
-    // Calque Tracé GPX / Strava dans le SVG (commun à tous les modes)
+    // Calque Tracé GPX / Strava dans le SVG (aligné dans le repère proportionnel cover)
     const svgBBox = (vectorData && vectorData.bbox) || appState.currentBBox;
     if (appState.gpxTrack && appState.showGpxTrack && svgBBox) {
-        svg += buildGpxSvgLayer(svgBBox, mapW, mapH, canvasW, format, mapBgColor);
+        svg += buildGpxSvgLayer(svgBBox, drawW, drawH, canvasW, format, mapBgColor);
     }
 
+    svg += `    </g>\n`;
     svg += `  </g>\n`;
 
     // Cartouche selon le mode de disposition
@@ -4515,7 +5063,7 @@ function setupEventListeners() {
         });
     });
 
-    // 3. Bascule Mode Vectoriel vs Mode Raster vs Mode Routes & Fleuves
+    // 3. Bascule Mode Vectoriel vs Mode Raster vs Mode Routes vs Mode Relief vs Mode Mix
     document.querySelectorAll('.mode-tab-btn').forEach(btn => {
         btn.addEventListener('click', () => {
             document.querySelectorAll('.mode-tab-btn').forEach(b => b.classList.remove('active'));
@@ -4525,9 +5073,13 @@ function setupEventListeners() {
             const secVector = document.getElementById('section-vector-settings');
             const secRaster = document.getElementById('section-raster-settings');
             const secRoads = document.getElementById('section-roads-settings');
+            const secRelief = document.getElementById('section-relief-settings');
+            const secMix = document.getElementById('section-mix-settings');
             if (secVector) secVector.style.display = appState.activeMode === 'vector' ? 'flex' : 'none';
             if (secRaster) secRaster.style.display = appState.activeMode === 'raster' ? 'flex' : 'none';
             if (secRoads) secRoads.style.display = appState.activeMode === 'roads' ? 'flex' : 'none';
+            if (secRelief) secRelief.style.display = appState.activeMode === 'relief' ? 'flex' : 'none';
+            if (secMix) secMix.style.display = appState.activeMode === 'mix' ? 'flex' : 'none';
 
             const btnCompileSpan = document.querySelector('#btn-compile-and-customize span');
             if (btnCompileSpan) {
@@ -4535,6 +5087,10 @@ function setupEventListeners() {
                     btnCompileSpan.innerText = 'Générer le plan urbain & Personnaliser';
                 } else if (appState.activeMode === 'raster') {
                     btnCompileSpan.innerText = 'Compiler la carte rando & Personnaliser';
+                } else if (appState.activeMode === 'relief') {
+                    btnCompileSpan.innerText = 'Compiler le relief 3D & Personnaliser';
+                } else if (appState.activeMode === 'mix') {
+                    btnCompileSpan.innerText = 'Compiler le Mix & Personnaliser';
                 } else {
                     btnCompileSpan.innerText = 'Compiler les lignes & Personnaliser';
                 }
@@ -4543,6 +5099,83 @@ function setupEventListeners() {
             updateInteractiveMapDisplay();
         });
     });
+
+    // 3.quater Réglages du Mode Mix
+    const bindMixToggle = (id, key) => {
+        const el = document.getElementById(id);
+        if (el) {
+            el.addEventListener('change', (e) => {
+                appState.mixSettings[key] = e.target.checked;
+            });
+        }
+    };
+    bindMixToggle('check-mix-relief', 'includeRelief');
+    bindMixToggle('check-mix-contours', 'includeContours');
+    bindMixToggle('check-mix-water', 'includeWater');
+    bindMixToggle('check-mix-roads', 'includeRoads');
+
+    const selMixStep = document.getElementById('select-mix-contour-step');
+    if (selMixStep) {
+        selMixStep.addEventListener('change', (e) => {
+            appState.mixSettings.contourStep = parseInt(e.target.value, 10) || 50;
+            appState.contourStep = appState.mixSettings.contourStep;
+        });
+    }
+    const selMixDens = document.getElementById('select-mix-roads-density');
+    if (selMixDens) {
+        selMixDens.addEventListener('change', (e) => {
+            appState.mixSettings.roadsDensity = e.target.value || 'standard';
+            appState.roadsDensity = appState.mixSettings.roadsDensity;
+        });
+    }
+    const selMixDem = document.getElementById('select-mix-dem-quality');
+    if (selMixDem) {
+        selMixDem.addEventListener('change', (e) => {
+            appState.mixSettings.demSize = parseInt(e.target.value, 10) || 1600;
+            appState.reliefDemSize = appState.mixSettings.demSize;
+        });
+    }
+
+    // 3.ter Réglages préalables du Mode Relief Ombré (Vue Carte)
+    const selReliefDem = document.getElementById('select-relief-dem-quality');
+    const lblReliefDem = document.getElementById('relief-dem-quality-label');
+    if (selReliefDem) {
+        selReliefDem.addEventListener('change', (e) => {
+            const val = parseInt(e.target.value, 10) || 1600;
+            appState.reliefDemSize = val;
+            if (lblReliefDem) lblReliefDem.innerText = `${val} px`;
+        });
+    }
+
+    const mapReliefZ = document.getElementById('input-map-relief-z');
+    const lblMapReliefZ = document.getElementById('map-relief-z-label');
+    if (mapReliefZ) {
+        mapReliefZ.addEventListener('input', (e) => {
+            const val = parseFloat(e.target.value);
+            appState.relief.zFactor = val;
+            if (lblMapReliefZ) lblMapReliefZ.innerText = `${val.toFixed(1)}×`;
+        });
+    }
+
+    const mapReliefAz = document.getElementById('input-map-relief-azimuth');
+    const lblMapReliefAz = document.getElementById('map-relief-azimuth-label');
+    if (mapReliefAz) {
+        mapReliefAz.addEventListener('input', (e) => {
+            const val = parseInt(e.target.value, 10);
+            appState.relief.azimuth = val;
+            if (lblMapReliefAz) lblMapReliefAz.innerText = formatAzimuthLabel(val);
+        });
+    }
+
+    const mapReliefEl = document.getElementById('input-map-relief-elevation');
+    const lblMapReliefEl = document.getElementById('map-relief-elevation-label');
+    if (mapReliefEl) {
+        mapReliefEl.addEventListener('input', (e) => {
+            const val = parseInt(e.target.value, 10);
+            appState.relief.elevation = val;
+            if (lblMapReliefEl) lblMapReliefEl.innerText = `${val}°`;
+        });
+    }
 
     // 3.bis Réglages du Mode Routes & Fleuves
     const selectRoadsDensity = document.getElementById('select-roads-density');
@@ -4729,7 +5362,7 @@ function setupEventListeners() {
     if (inputCustomH) inputCustomH.addEventListener('input', onCustomDimensionsChange);
     if (selectCustomUnit) selectCustomUnit.addEventListener('change', onCustomDimensionsChange);
 
-    document.querySelectorAll('.pill-btn').forEach(btn => {
+    document.querySelectorAll('.pill-btn[data-cw]').forEach(btn => {
         btn.addEventListener('click', () => {
             const cw = parseFloat(btn.dataset.cw);
             const ch = parseFloat(btn.dataset.ch);
@@ -4740,6 +5373,38 @@ function setupEventListeners() {
             }
         });
     });
+
+    // Bascule Portrait ↔ Paysage & réinitialisation / rotation du cadre de prise
+    const btnSwapOrient = document.getElementById('btn-swap-custom-orientation');
+    if (btnSwapOrient) {
+        btnSwapOrient.addEventListener('click', () => {
+            if (!inputCustomW || !inputCustomH) return;
+            const prevW = parseFloat(inputCustomW.value) || 50;
+            const prevH = parseFloat(inputCustomH.value) || 70;
+            inputCustomW.value = prevH;
+            inputCustomH.value = prevW;
+            onCustomDimensionsChange();
+        });
+    }
+
+    const btnResetFrame = document.getElementById('btn-reset-frame-size');
+    if (btnResetFrame) {
+        btnResetFrame.addEventListener('click', () => {
+            appState.frameScale = 1.0;
+            appState.frameRotationDeg = 0;
+            updateFrameDimensions();
+        });
+    }
+
+    const rotSlider = document.getElementById('input-frame-rotation');
+    if (rotSlider) {
+        rotSlider.addEventListener('input', (e) => {
+            appState.frameRotationDeg = parseInt(e.target.value, 10) || 0;
+            updateFrameDimensions();
+        });
+    }
+
+    setupFrameInteractionHandles();
 
     // 11. Titre & Sous-titre Carte
     const titleInput = document.getElementById('input-title');
@@ -4975,6 +5640,169 @@ function setupEventListeners() {
     window.addEventListener('resize', updateFrameDimensions);
 }
 
+function setupFrameInteractionHandles() {
+    const frame = document.getElementById('crop-frame');
+    if (!frame) return;
+
+    const roundDimForUnit = (val, unit) => {
+        if (unit === 'px' || unit === 'mm') return Math.max(10, Math.round(val));
+        return Math.max(1, Math.round(val * 10) / 10);
+    };
+
+    const syncCustomDimInputs = (w, h) => {
+        const inW = document.getElementById('input-custom-w');
+        const inH = document.getElementById('input-custom-h');
+        if (inW) inW.value = w;
+        if (inH) inH.value = h;
+    };
+
+    // 1. Poignées de redimensionnement (coins = zoom du cadre, bords = largeur/hauteur en format custom)
+    document.querySelectorAll('.crop-handle[data-handle]').forEach(handle => {
+        handle.addEventListener('pointerdown', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+
+            const handleType = handle.dataset.handle;
+            const rect = frame.getBoundingClientRect();
+            const cx = (rect.left + rect.right) * 0.5;
+            const cy = (rect.top + rect.bottom) * 0.5;
+            const startW = parseFloat(frame.style.width) || rect.width;
+            const startH = parseFloat(frame.style.height) || rect.height;
+            const rotRad = (appState.frameRotationDeg || 0) * Math.PI / 180;
+            const cosR = Math.cos(-rotRad);
+            const sinR = Math.sin(-rotRad);
+            const startCustomW = (appState.customFormat && appState.customFormat.w) || 50;
+            const startCustomH = (appState.customFormat && appState.customFormat.h) || 70;
+            const customUnit = (appState.customFormat && appState.customFormat.unit) || 'cm';
+
+            const signX = handleType.includes('e') ? 1 : (handleType.includes('w') ? -1 : 0);
+            const signY = handleType.includes('s') ? 1 : (handleType.includes('n') ? -1 : 0);
+            const isEdge = handleType === 'n' || handleType === 's' || handleType === 'w' || handleType === 'e';
+
+            frame.classList.add('is-interacting');
+            handle.setPointerCapture(e.pointerId);
+
+            const onMove = (ev) => {
+                const dx = ev.clientX - cx;
+                const dy = ev.clientY - cy;
+                const lx = dx * cosR - dy * sinR;
+                const ly = dx * sinR + dy * cosR;
+                const { maxFrameW, maxFrameH } = getMaxCropFrameBounds();
+
+                const desiredW = signX !== 0 ? Math.max(80, Math.min(maxFrameW, 2 * signX * lx)) : startW;
+                const desiredH = signY !== 0 ? Math.max(80, Math.min(maxFrameH, 2 * signY * ly)) : startH;
+
+                if (appState.formatKey === 'custom' && (isEdge || ev.altKey)) {
+                    const newW = isEdge && (handleType === 'n' || handleType === 's') ? startW : desiredW;
+                    const newH = isEdge && (handleType === 'w' || handleType === 'e') ? startH : desiredH;
+                    const newRatio = Math.max(0.18, Math.min(5.0, newW / Math.max(40, newH)));
+
+                    if (handleType === 'n' || handleType === 's') {
+                        const nextH = roundDimForUnit(startCustomW / newRatio, customUnit);
+                        appState.customFormat = { w: startCustomW, h: nextH, unit: customUnit };
+                    } else if (handleType === 'w' || handleType === 'e') {
+                        const nextW = roundDimForUnit(startCustomH * newRatio, customUnit);
+                        appState.customFormat = { w: nextW, h: startCustomH, unit: customUnit };
+                    } else {
+                        const nextW = roundDimForUnit((newW / Math.max(40, startW)) * startCustomW, customUnit);
+                        const nextH = roundDimForUnit((newH / Math.max(40, startH)) * startCustomH, customUnit);
+                        appState.customFormat = { w: nextW, h: nextH, unit: customUnit };
+                    }
+                    syncCustomDimInputs(appState.customFormat.w, appState.customFormat.h);
+
+                    const { baseW } = computeBaseFrameSize(appState.customFormat.w / appState.customFormat.h, maxFrameW, maxFrameH);
+                    appState.frameScale = Math.max(0.18, Math.min(1.0, newW / Math.max(1, baseW)));
+                } else {
+                    const format = POSTER_FORMATS[appState.formatKey];
+                    const { baseW, baseH } = computeBaseFrameSize(format ? format.ratio : 1.0, maxFrameW, maxFrameH);
+                    const scaleX = signX !== 0 ? desiredW / Math.max(1, baseW) : 0;
+                    const scaleY = signY !== 0 ? desiredH / Math.max(1, baseH) : 0;
+                    const nextScale = Math.max(scaleX, scaleY);
+                    appState.frameScale = Math.max(0.18, Math.min(1.0, nextScale));
+                }
+
+                updateFrameDimensions();
+            };
+
+            const onEnd = () => {
+                frame.classList.remove('is-interacting');
+                window.removeEventListener('pointermove', onMove);
+                window.removeEventListener('pointerup', onEnd);
+                window.removeEventListener('pointercancel', onEnd);
+                updateBoundingBox();
+            };
+
+            window.addEventListener('pointermove', onMove);
+            window.addEventListener('pointerup', onEnd);
+            window.addEventListener('pointercancel', onEnd);
+        });
+    });
+
+    // 2. Poignée de rotation libre du cadre
+    const rotateHandle = document.getElementById('crop-rotate-handle');
+    if (rotateHandle) {
+        rotateHandle.addEventListener('pointerdown', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+
+            const rect = frame.getBoundingClientRect();
+            const cx = (rect.left + rect.right) * 0.5;
+            const cy = (rect.top + rect.bottom) * 0.5;
+
+            frame.classList.add('is-interacting');
+            rotateHandle.setPointerCapture(e.pointerId);
+
+            const onMove = (ev) => {
+                let deg = Math.round(Math.atan2(ev.clientX - cx, -(ev.clientY - cy)) * 180 / Math.PI);
+                if (ev.shiftKey) {
+                    deg = Math.round(deg / 15) * 15;
+                } else {
+                    for (const snap of [-180, -90, 0, 90, 180]) {
+                        if (Math.abs(deg - snap) <= 3) {
+                            deg = snap;
+                            break;
+                        }
+                    }
+                }
+                if (deg > 180) deg -= 360;
+                if (deg < -180) deg += 360;
+                appState.frameRotationDeg = deg;
+                updateFrameDimensions();
+            };
+
+            const onEnd = () => {
+                frame.classList.remove('is-interacting');
+                window.removeEventListener('pointermove', onMove);
+                window.removeEventListener('pointerup', onEnd);
+                window.removeEventListener('pointercancel', onEnd);
+                updateBoundingBox();
+            };
+
+            window.addEventListener('pointermove', onMove);
+            window.addEventListener('pointerup', onEnd);
+            window.addEventListener('pointercancel', onEnd);
+        });
+
+        rotateHandle.addEventListener('dblclick', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            appState.frameRotationDeg = 0;
+            updateFrameDimensions();
+        });
+    }
+
+    // 3. Pilule angle -> clic pour remettre à 0°
+    const anglePill = document.getElementById('crop-angle-pill');
+    if (anglePill) {
+        anglePill.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            appState.frameRotationDeg = 0;
+            updateFrameDimensions();
+        });
+    }
+}
+
 /**
  * ------------------------------------------------------------------------------
  * 14. COMPILATION TOPOGRAPHIQUE & PAGE STUDIO
@@ -4994,6 +5822,7 @@ async function compileContoursAndEnterStudio() {
     const progressBar = document.getElementById('progress-bar-fill');
     const progressCount = document.getElementById('progress-count-label');
 
+    modal.dataset.loaderMode = appState.activeMode || 'vector';
     modal.classList.add('show');
 
     // 1. Branche rapide : Mode Dalles Raster (Cartes Rando / IGN / OpenTopo)
@@ -5011,27 +5840,9 @@ async function compileContoursAndEnterStudio() {
             const previewW = previewRatio >= 1 ? 1800 : Math.round(1800 * previewRatio);
             const previewH = previewRatio >= 1 ? Math.round(1800 / previewRatio) : 1800;
 
-            let marginX = 0, marginY = 0, cartoucheH = 0;
-            let mapX = 0, mapY = 0, mapW = previewW, mapH = previewH;
-            if (appState.layoutMode === 'poster') {
-                marginX = Math.round(previewW * 0.045);
-                marginY = Math.round(previewH * 0.045);
-                cartoucheH = computePosterCartoucheHeight(appState.layoutMode, previewW, previewH);
-                mapX = marginX;
-                mapY = marginY;
-                mapW = previewW - (marginX * 2);
-                mapH = previewH - (marginY * 2) - cartoucheH;
-            } else if (appState.layoutMode === 'poster-fullbleed') {
-                cartoucheH = computePosterCartoucheHeight(appState.layoutMode, previewW, previewH);
-                mapX = 0;
-                mapY = 0;
-                mapW = previewW;
-                mapH = previewH - cartoucheH;
-            }
-
             const rasterCanvas = document.createElement('canvas');
-            rasterCanvas.width = mapW;
-            rasterCanvas.height = mapH;
+            rasterCanvas.width = previewW;
+            rasterCanvas.height = previewH;
             const rCtx = rasterCanvas.getContext('2d');
             rCtx.imageSmoothingEnabled = true;
             rCtx.imageSmoothingQuality = 'high';
@@ -5040,13 +5851,14 @@ async function compileContoursAndEnterStudio() {
             progressBar.style.width = '75%';
             progressCount.innerText = "Etape 2/2 (75%)";
 
-            await renderRasterTilesEngine(rCtx, 0, 0, mapW, mapH, previewW);
+            await renderRasterTilesEngine(rCtx, 0, 0, previewW, previewH, previewW);
 
             appState.compiledData = {
                 mode: 'raster',
                 rasterCanvas,
-                mapW,
-                mapH,
+                mapW: previewW,
+                mapH: previewH,
+                sourceRatio: previewRatio,
                 bbox: { ...appState.currentBBox },
                 center: { ...appState.currentCenter }
             };
@@ -5120,6 +5932,237 @@ async function compileContoursAndEnterStudio() {
         }
     }
 
+    // 1.ter Branche Mode Relief Ombré (GPU WebGL2 Shaded Relief)
+    if (appState.activeMode === 'relief') {
+        const renderer = getReliefRenderer();
+        if (!renderer) {
+            alert("WebGL2 est requis pour le moteur Relief Ombré GPU. Vérifiez que l'accélération matérielle est activée dans votre navigateur.");
+            modal.classList.remove('show');
+            return;
+        }
+
+        stepTitle.innerText = "Extraction du Modèle Numérique de Terrain (MNT)...";
+        stepDetail.innerText = "Téléchargement haute précision (Terrarium / Terrain-RGB Float32)...";
+        progressBar.style.width = '25%';
+        progressCount.innerText = "Étape 1/3 (25%)";
+        await new Promise(r => setTimeout(r, 40));
+
+        try {
+            const demMaxSize = appState.reliefDemSize || 1600;
+            const frameScaleBoost = (appState.frameScale && appState.frameScale < 0.55) ? 1 : 0;
+            const zoomBoost = (demMaxSize >= 2000 ? 2 : 1) + frameScaleBoost;
+            const targetZoom = Math.min(15, appState.map.getZoom() + zoomBoost);
+            const demData = await fetchReliefElevationData(appState.currentBBox, targetZoom, demMaxSize);
+
+            stepTitle.innerText = "Préparation de la Heightmap GPU WebGL2...";
+            stepDetail.innerText = `Upload texture R32F (${demData.gridW}×${demData.gridH} texels, ${Math.round(demData.minH)}m à ${Math.round(demData.maxH)}m).`;
+            progressBar.style.width = '80%';
+            progressCount.innerText = "Étape 2/3 (80%)";
+            await new Promise(r => setTimeout(r, 30));
+
+            const compiledPayload = {
+                mode: 'relief',
+                grid: demData.grid,
+                gridW: demData.gridW,
+                gridH: demData.gridH,
+                minH: demData.minH,
+                maxH: demData.maxH,
+                worldWidthMeters: demData.worldWidthMeters,
+                worldHeightMeters: demData.worldHeightMeters,
+                contours: null,
+                contourGridW: null,
+                contourGridH: null,
+                peaks: [],
+                cities: [],
+                bbox: { ...appState.currentBBox },
+                center: { ...appState.currentCenter }
+            };
+
+            renderer.setElevationData(compiledPayload);
+            appState.compiledData = compiledPayload;
+            appState.showReliefLayer = true;
+
+            progressBar.style.width = '100%';
+            progressCount.innerText = "Relief prêt !";
+            modal.classList.remove('show');
+            appState.toponymyReady = false;
+            appState.toponymyLoading = true;
+            appState.toponymyError = null;
+
+            enterStudioMode();
+            loadToponymyInBackground(demData.grid, demData.gridW, demData.gridH, demData.minH, demData.maxH);
+            return;
+        } catch (err) {
+            console.error("Erreur durant la compilation du relief 3D :", err);
+            alert(`Erreur Relief Ombré : ${err.message}`);
+            modal.classList.remove('show');
+            return;
+        }
+    }
+
+    // 1.quater Branche Mode Mix (Composition libre : Relief 3D + Courbes + Eau + Routes)
+    if (appState.activeMode === 'mix') {
+        const mix = appState.mixSettings || {};
+        const hasRelief = !!mix.includeRelief;
+        const hasContours = !!mix.includeContours;
+        const hasWater = !!mix.includeWater;
+        const hasRoads = !!mix.includeRoads;
+
+        if (!hasRelief && !hasContours && !hasWater && !hasRoads) {
+            modal.classList.remove('show');
+            alert("Sélectionnez au moins un calque dans le panneau Mode Mix.");
+            return;
+        }
+
+        const renderer = hasRelief ? getReliefRenderer() : null;
+        if (hasRelief && !renderer) {
+            alert("WebGL2 est requis lorsque le calque Relief Ombré 3D est actif en Mode Mix.");
+            modal.classList.remove('show');
+            return;
+        }
+
+        try {
+            let grid = null, gridW = null, gridH = null, minH = 0, maxH = 0, worldWidthMeters = 0, worldHeightMeters = 0;
+            let contours = null, contourGridW = null, contourGridH = null, contourLabels = [];
+            let vectorResult = null;
+
+            if (hasRelief || hasContours) {
+                stepTitle.innerText = "Mode Mix : Téléchargement du relief MNT...";
+                stepDetail.innerText = "Acquisition altimétrique haute définition pour le relief et les courbes.";
+                progressBar.style.width = '25%';
+                progressCount.innerText = "Étape 1/3 (25%)";
+                await new Promise(r => setTimeout(r, 40));
+
+                const demMaxSize = hasRelief ? (mix.demSize || appState.reliefDemSize || 1600) : 700;
+                const frameScaleBoost = (appState.frameScale && appState.frameScale < 0.55) ? 1 : 0;
+                const zoomBoost = (hasRelief && demMaxSize >= 2000 ? 2 : 1) + frameScaleBoost;
+                const targetZoom = Math.min(hasRelief ? 15 : 14, appState.map.getZoom() + zoomBoost);
+
+                const demData = hasRelief
+                    ? await fetchReliefElevationData(appState.currentBBox, targetZoom, demMaxSize)
+                    : await fetchElevationGrid(appState.currentBBox, targetZoom, demMaxSize);
+
+                grid = demData.grid;
+                gridW = demData.gridW;
+                gridH = demData.gridH;
+                minH = demData.minH;
+                maxH = demData.maxH;
+                worldWidthMeters = demData.worldWidthMeters;
+                worldHeightMeters = demData.worldHeightMeters;
+
+                if (hasContours) {
+                    stepTitle.innerText = "Vectorisation des courbes de niveau...";
+                    stepDetail.innerText = `Calcul des isocontours (Pas de ${appState.contourStep}m).`;
+                    progressBar.style.width = '50%';
+                    progressCount.innerText = "Étape 2/3 (50%)";
+                    await new Promise(r => setTimeout(r, 30));
+
+                    const tempFormat = POSTER_FORMATS[appState.formatKey] || POSTER_FORMATS['a4-portrait'];
+                    const tempDim = tempFormat.hd;
+
+                    if (gridW > 950) {
+                        const cStep = Math.ceil(gridW / 700);
+                        contourGridW = Math.floor((gridW - 1) / cStep) + 1;
+                        contourGridH = Math.floor((gridH - 1) / cStep) + 1;
+                        const cGrid = new Float32Array(contourGridW * contourGridH);
+                        for (let y = 0; y < contourGridH; y++) {
+                            const sy = Math.min(gridH - 1, y * cStep);
+                            for (let x = 0; x < contourGridW; x++) {
+                                cGrid[y * contourGridW + x] = grid[sy * gridW + Math.min(gridW - 1, x * cStep)];
+                            }
+                        }
+                        contours = computeMarchingSquaresContours(cGrid, contourGridW, contourGridH, appState.contourStep);
+                    } else {
+                        contourGridW = gridW;
+                        contourGridH = gridH;
+                        contours = computeMarchingSquaresContours(grid, contourGridW, contourGridH, appState.contourStep);
+                    }
+
+                    const cScaleX = tempDim.width / Math.max(1, contourGridW - 1);
+                    const cScaleY = tempDim.height / Math.max(1, contourGridH - 1);
+                    contourLabels = generateContourLabelsData(contours, 0, 0, cScaleX, cScaleY, tempDim.width);
+                }
+            }
+
+            if (hasWater || hasRoads) {
+                stepTitle.innerText = "Mode Mix : Téléchargement hydrographie & routes...";
+                stepDetail.innerText = "Extraction vectorielle OpenFreeMap (fleuves, lacs, axes routiers)...";
+                progressBar.style.width = '75%';
+                progressCount.innerText = "Étape 3/3 (75%)";
+                await new Promise(r => setTimeout(r, 40));
+
+                vectorResult = await fetchUrbanRoadsAndWaterways(appState.currentBBox, mix.roadsDensity || appState.roadsDensity || 'standard', {
+                    includeWaterways: hasWater,
+                    includeWaterbodies: hasWater,
+                    includeMotorways: hasRoads,
+                    includePrimary: hasRoads,
+                    includeResidential: hasRoads
+                });
+            }
+
+            const compiledPayload = {
+                mode: 'mix',
+                hasRelief,
+                hasContours,
+                hasWater,
+                hasRoads,
+                grid,
+                gridW,
+                gridH,
+                minH,
+                maxH,
+                worldWidthMeters,
+                worldHeightMeters,
+                contours,
+                contourGridW,
+                contourGridH,
+                contourLabels,
+                waterways: vectorResult ? vectorResult.waterways : [],
+                waterBodies: vectorResult ? vectorResult.waterBodies : [],
+                motorways: vectorResult ? vectorResult.motorways : [],
+                roadsMajor: vectorResult ? vectorResult.roadsMajor : [],
+                roadsMinor: vectorResult ? vectorResult.roadsMinor : [],
+                peaks: [],
+                cities: (!grid && vectorResult && vectorResult.cities) ? vectorResult.cities : [],
+                bbox: { ...appState.currentBBox },
+                center: { ...appState.currentCenter }
+            };
+
+            if (hasRelief && renderer && grid) {
+                renderer.setElevationData(compiledPayload);
+            }
+
+            appState.showReliefLayer = hasRelief;
+            appState.reliefShowContours = hasContours;
+            appState.showWaterBodies = hasWater;
+            appState.showWaterways = hasWater;
+            appState.showMotorways = hasRoads;
+            appState.showRoadsMajor = hasRoads;
+            appState.showRoadsMinor = hasRoads;
+            appState.compiledData = compiledPayload;
+
+            progressBar.style.width = '100%';
+            progressCount.innerText = "Mix prêt !";
+            modal.classList.remove('show');
+            appState.toponymyReady = false;
+            appState.toponymyLoading = true;
+            appState.toponymyError = null;
+
+            enterStudioMode();
+            if (grid) {
+                loadToponymyInBackground(grid, gridW, gridH, minH, maxH);
+            } else {
+                loadRoadsToponymyInBackground();
+            }
+            return;
+        } catch (err) {
+            console.error("Erreur durant la compilation Mode Mix :", err);
+            alert(`Erreur Mode Mix : ${err.message}`);
+            modal.classList.remove('show');
+            return;
+        }
+    }
+
     // 2. Branche classique : Mode Vectoriel (MNT, Isocontours DEM, Toponymie)
     stepTitle.innerText = "Compilation topographique en cours...";
     stepDetail.innerText = "Telechargement du Modele Numerique de Terrain (MNT mondial).";
@@ -5129,7 +6172,7 @@ async function compileContoursAndEnterStudio() {
     try {
         const targetZoom = Math.min(14, appState.map.getZoom() + 1);
         const demSampleSize = 700;
-        const { grid, gridW, gridH, minH, maxH } = await fetchElevationGrid(appState.currentBBox, targetZoom, demSampleSize);
+        const { grid, gridW, gridH, minH, maxH, worldWidthMeters, worldHeightMeters } = await fetchElevationGrid(appState.currentBBox, targetZoom, demSampleSize);
 
         stepTitle.innerText = "Vectorisation des isocontours (Marching Squares)...";
         stepDetail.innerText = `Calcul des courbes entre ${Math.round(minH)}m et ${Math.round(maxH)}m (Pas de ${appState.contourStep}m).`;
@@ -5139,9 +6182,6 @@ async function compileContoursAndEnterStudio() {
 
         // Isocontours Marching Squares
         const contours = computeMarchingSquaresContours(grid, gridW, gridH, appState.contourStep);
-
-        // Ombrage de relief 3D precalcule
-        const hsCanvas = generateHillshadeCanvas(grid, gridW, gridH);
 
         // Donnees d'altitudes sur les lignes
         const tempFormat = POSTER_FORMATS[appState.formatKey];
@@ -5157,11 +6197,14 @@ async function compileContoursAndEnterStudio() {
             peaks: [],
             cities: [],
             contourLabels,
+            grid,
             gridW,
             gridH,
             minH,
             maxH,
-            hsCanvas,
+            worldWidthMeters,
+            worldHeightMeters,
+            hsCanvas: null,
             bbox: { ...appState.currentBBox },
             center: { ...appState.currentCenter }
         };
@@ -5258,7 +6301,7 @@ async function loadToponymyInBackground(grid, gridW, gridH, minH, maxH) {
                 Math.hypot(sc.gridX - fc.gridX, sc.gridY - fc.gridY) < minCitySpace
             )) {
                 spacedFastCities.push(fc);
-                if (spacedFastCities.length >= 26) break;
+                if (spacedFastCities.length >= 45) break;
             }
         }
 
@@ -5295,7 +6338,7 @@ async function loadToponymyInBackground(grid, gridW, gridH, minH, maxH) {
         }
 
         appState.compiledData.peaks = combinedPeaks;
-        appState.compiledData.cities = mergedCities.slice(0, 28);
+        appState.compiledData.cities = mergedCities.slice(0, 45);
         updateToponymyStatus('ready', appState.compiledData.peaks.length, appState.compiledData.cities.length);
         renderStudioPreview();
     } catch (err) {
@@ -5356,14 +6399,14 @@ function updateToponymyStatus(status, peaksCount = 0, citiesCount = 0) {
         citiesCount = appState.compiledData.cities ? appState.compiledData.cities.length : citiesCount;
     }
 
-    const isRoads = appState.compiledData && appState.compiledData.mode === 'roads';
+    const noElevGrid = appState.compiledData && (appState.compiledData.mode === 'roads' || (appState.compiledData.mode === 'mix' && !appState.compiledData.grid));
     statusEl.className = `studio-toponymy-status ${status}`;
     if (status === 'loading') {
-        statusEl.innerHTML = isRoads
+        statusEl.innerHTML = noElevGrid
             ? '<span class="status-dot"></span><span>Recherche des communes et quartiers en arrière-plan…</span>'
             : '<span class="status-dot"></span><span>Recherche des villes et sommets en arrière-plan…</span>';
     } else if (status === 'ready') {
-        statusEl.innerHTML = isRoads
+        statusEl.innerHTML = noElevGrid
             ? `<span class="status-dot"></span><span>Plan prêt · ${citiesCount} communes & quartiers</span>`
             : `<span class="status-dot"></span><span>Toponymie prête · ${citiesCount} villes, ${peaksCount} sommets</span>`;
     } else {
@@ -5419,47 +6462,122 @@ function generateContourLabelsData(contours, mapX, mapY, scaleX, scaleY, canvasW
     return placedLabels;
 }
 
+function updateAlphaStageAppearance() {
+    const viewport = document.querySelector('.studio-viewport');
+    const bar = document.getElementById('alpha-tone-bar');
+    const btnLight = document.getElementById('btn-alpha-light');
+    const btnDark = document.getElementById('btn-alpha-dark');
+    const colors = appState.customColors || {};
+    const isTransparent = !!(colors.isTransparent || colors.isMapTransparent || colors.bg === 'transparent' || colors.mapBg === 'transparent');
+    const tone = appState.alphaTone === 'dark' ? 'dark' : 'light';
+
+    if (bar) {
+        bar.style.display = isTransparent ? 'flex' : 'none';
+    }
+    if (btnLight) btnLight.classList.toggle('active', tone === 'light');
+    if (btnDark) btnDark.classList.toggle('active', tone === 'dark');
+
+    if (viewport) {
+        viewport.classList.toggle('alpha-stage-light', isTransparent && tone === 'light');
+        viewport.classList.toggle('alpha-stage-dark', isTransparent && tone === 'dark');
+    }
+}
+
 function enterStudioMode() {
     document.getElementById('view-map').style.display = 'none';
     document.getElementById('view-studio').style.display = 'flex';
 
-    const mode = appState.compiledData ? appState.compiledData.mode : appState.activeMode;
+    const data = appState.compiledData;
+    const mode = data ? data.mode : appState.activeMode;
     const isRaster = mode === 'raster';
     const isRoads = mode === 'roads';
+    const isRelief = mode === 'relief';
+    const isMix = mode === 'mix';
 
-    // Affichage des blocs couleurs selon le mode
+    const hasRelief = !isRaster && (isRelief || (isMix && !!(data && data.hasRelief)));
+    const hasContours = !isRaster && ((mode === 'vector') || (isMix && !!(data && data.hasContours)));
+    const hasWater = !isRaster && (isRoads || (isMix && !!(data && data.hasWater)));
+    const hasRoads = !isRaster && (isRoads || (isMix && !!(data && data.hasRoads)));
+
+    // Affichage des blocs couleurs selon les calques compilés
     const topoColors = document.getElementById('studio-colors-topo');
     const roadsColors = document.getElementById('studio-colors-roads');
-    if (topoColors) topoColors.style.display = (isRaster || isRoads) ? 'none' : 'block';
-    if (roadsColors) roadsColors.style.display = isRoads ? 'block' : 'none';
+    const reliefColors = document.getElementById('studio-colors-relief');
+    const reliefControls = document.getElementById('studio-relief-controls');
 
-    // Affichage des calques selon le mode
+    if (topoColors) {
+        topoColors.style.display = (hasContours || ((isRelief || isMix) && appState.reliefShowContours)) ? 'block' : 'none';
+    }
+    if (roadsColors) {
+        roadsColors.style.display = (hasWater || hasRoads) ? 'block' : 'none';
+        const setInputRowVisible = (elId, visible) => {
+            const el = document.getElementById(elId);
+            const row = el && el.closest('.color-picker-row, .stroke-slider-row');
+            if (row) row.style.display = visible ? 'flex' : 'none';
+        };
+        setInputRowVisible('color-roads-waterbody', hasWater);
+        setInputRowVisible('color-roads-water', hasWater);
+        setInputRowVisible('input-stroke-water', hasWater);
+        setInputRowVisible('color-roads-major', hasRoads);
+        setInputRowVisible('input-stroke-roads-major', hasRoads);
+        setInputRowVisible('color-roads-minor', hasRoads);
+        setInputRowVisible('input-stroke-roads-minor', hasRoads);
+    }
+    if (reliefColors) {
+        reliefColors.style.display = hasRelief ? 'flex' : 'none';
+        if (hasRelief) {
+            reliefColors.style.flexDirection = 'column';
+            reliefColors.style.gap = '8px';
+        }
+    }
+    if (reliefControls) reliefControls.style.display = hasRelief ? 'flex' : 'none';
+
+    // Affichage des calques selon les couches actives (interface épurée par mode)
     const topoToggles = document.getElementById('studio-toggles-topo');
     const roadsToggles = document.getElementById('studio-toggles-roads');
-    if (topoToggles) topoToggles.style.display = (isRaster || isRoads) ? 'none' : 'block';
-    if (roadsToggles) roadsToggles.style.display = isRoads ? 'block' : 'none';
+    const reliefToggles = document.getElementById('studio-toggles-relief');
+    if (topoToggles) topoToggles.style.display = hasContours ? 'block' : 'none';
+    if (roadsToggles) {
+        roadsToggles.style.display = (hasWater || hasRoads) ? 'block' : 'none';
+        const setRow = (id, vis) => {
+            const r = document.getElementById(id);
+            if (r) r.style.display = vis ? 'flex' : 'none';
+        };
+        setRow('row-toggle-waterbodies', hasWater);
+        setRow('row-toggle-waterways', hasWater);
+        setRow('row-toggle-motorways', hasRoads);
+        setRow('row-toggle-roads-major', hasRoads);
+        setRow('row-toggle-roads-minor', hasRoads);
+    }
+    if (reliefToggles) {
+        const showOptContoursToggle = isRelief || (isMix && !hasContours && !!(data && data.grid));
+        reliefToggles.style.display = (hasRelief || showOptContoursToggle) ? 'block' : 'none';
+        const rowMixRel = document.getElementById('row-toggle-mix-relief');
+        if (rowMixRel) rowMixRel.style.display = (isMix && hasRelief) ? 'flex' : 'none';
+        const rowRelCont = document.getElementById('row-toggle-relief-contours');
+        if (rowRelCont) rowRelCont.style.display = showOptContoursToggle ? 'flex' : 'none';
+    }
 
-    const strokeRows = document.querySelectorAll('.stroke-slider-row');
-    strokeRows.forEach(el => {
-        if (el.closest('#studio-gpx-group')) {
-            el.style.display = 'flex';
-            return;
-        }
-        if (isRaster) {
-            el.style.display = 'none';
-        } else if (isRoads) {
-            const inRoads = el.closest('#studio-colors-roads');
-            el.style.display = inRoads ? 'flex' : 'none';
-        } else {
-            const inTopo = el.closest('#studio-colors-topo');
-            el.style.display = inTopo ? 'flex' : 'none';
+    const rowPeaks = document.getElementById('row-toggle-peaks');
+    if (rowPeaks) rowPeaks.style.display = (!isRaster && data && data.grid) ? 'flex' : 'none';
+
+    document.querySelectorAll('.stroke-slider-row').forEach(el => {
+        if (el.closest('#studio-gpx-group') || el.closest('#studio-colors-roads')) return;
+        const inTopo = el.closest('#studio-colors-topo');
+        if (inTopo) {
+            el.style.display = hasContours ? 'flex' : 'none';
         }
     });
 
     const majorFreqRow = document.getElementById('studio-major-freq-row');
-    if (majorFreqRow) majorFreqRow.style.display = (!isRaster && !isRoads) ? 'block' : 'none';
+    if (majorFreqRow) majorFreqRow.style.display = hasContours ? 'block' : 'none';
+
+    if (!appState.paletteCustomModified && typeof appState.applyResolvedPreset === 'function') {
+        appState.applyResolvedPreset(appState.activePaletteKey || 'gold', false);
+    }
 
     syncStudioInputsFromState();
+    updateAlphaStageAppearance();
     updateGpxUiPanels();
     updateToponymyStatus(appState.toponymyLoading ? 'loading' : appState.toponymyReady ? 'ready' : 'error');
     renderStudioPreview();
@@ -5691,11 +6809,478 @@ function syncStudioInputsFromState() {
     const tCities = document.getElementById('studio-toggle-cities');
     if (tCities) tCities.checked = appState.showLabels;
 
-    const tHs = document.getElementById('studio-toggle-hillshade');
-    if (tHs) tHs.checked = appState.showHillshade;
+    const sCitiesLevel = document.getElementById('studio-select-cities-level');
+    if (sCitiesLevel) sCitiesLevel.value = appState.citiesLevel || 'villages';
+    const rCitiesLevel = document.getElementById('row-cities-level');
+    if (rCitiesLevel) rCitiesLevel.style.display = appState.showLabels ? 'block' : 'none';
 
     const tScale = document.getElementById('studio-toggle-scale');
     if (tScale) tScale.checked = appState.showScaleNorth;
+
+    const tMixRel = document.getElementById('studio-toggle-mix-relief');
+    if (tMixRel) tMixRel.checked = appState.showReliefLayer !== false;
+
+    syncReliefInputsFromState();
+    updateAlphaStageAppearance();
+}
+
+function updateReliefCompassUI(azimuthDeg) {
+    const sun = document.getElementById('studio-compass-sun');
+    const ray = document.getElementById('studio-compass-ray');
+    const az = ((Number(azimuthDeg) || 0) % 360 + 360) % 360;
+    const rad = az * Math.PI / 180;
+    if (sun) {
+        const sx = 36 + Math.sin(rad) * 24;
+        const sy = 36 - Math.cos(rad) * 24;
+        sun.style.left = `${sx.toFixed(1)}px`;
+        sun.style.top = `${sy.toFixed(1)}px`;
+    }
+    if (ray) {
+        ray.style.transform = `translateY(-50%) rotate(${(az - 90).toFixed(1)}deg)`;
+    }
+}
+
+function syncReliefInputsFromState() {
+    const r = appState.relief;
+    const setColorPair = (cId, hId, val) => {
+        const cEl = document.getElementById(cId);
+        const hEl = document.getElementById(hId);
+        if (cEl && val && val.startsWith('#')) cEl.value = val;
+        if (hEl && val) hEl.value = val.toUpperCase();
+    };
+    setColorPair('color-relief-shadow', 'hex-relief-shadow', r.shadowColor);
+    setColorPair('color-relief-highlight', 'hex-relief-highlight', r.highlightColor);
+
+    const selColorMode = document.getElementById('select-relief-color-mode');
+    if (selColorMode) selColorMode.value = String(r.alphaMode || 0);
+
+    const selBlendMode = document.getElementById('select-relief-blend-mode');
+    if (selBlendMode) selBlendMode.value = r.blendMode || 'source-over';
+
+    const setRange = (inId, lblId, val, fmt) => {
+        const el = document.getElementById(inId);
+        const lb = document.getElementById(lblId);
+        if (el) el.value = val;
+        if (lb) lb.innerText = fmt(val);
+    };
+
+    setRange('input-relief-plain', 'label-relief-plain', r.plainLevel, v => `${Math.round(v * 100)}%`);
+    setRange('input-relief-contrast', 'label-relief-contrast', r.contrast, v => Number(v).toFixed(2));
+    setRange('input-relief-gamma', 'label-relief-gamma', r.gamma, v => Number(v).toFixed(2));
+    setRange('input-studio-relief-z', 'label-studio-relief-z', r.zFactor, v => `${Number(v).toFixed(1)}×`);
+    setRange('input-studio-relief-azimuth', 'label-studio-relief-azimuth', r.azimuth, formatAzimuthLabel);
+    setRange('input-studio-relief-elevation', 'label-studio-relief-elevation', r.elevation, v => `${Math.round(v)}°`);
+    setRange('input-studio-relief-softness', 'label-studio-relief-softness', r.shadowSoftness, v => `${Math.round(v * 100)}%`);
+    setRange('input-studio-relief-ao', 'label-studio-relief-ao', r.aoStrength, v => `${Math.round(v * 100)}%`);
+    setRange('input-studio-relief-smooth', 'label-studio-relief-smooth', r.smooth, v => `${Math.round(v * 100)}%`);
+    setRange('input-studio-relief-hypso', 'label-studio-relief-hypso', r.hypsoTint, v => `${Math.round(v * 100)}%`);
+
+    updateReliefCompassUI(r.azimuth);
+
+    const tShadows = document.getElementById('studio-toggle-relief-shadows');
+    if (tShadows) tShadows.checked = r.enableShadows !== false;
+    const rowSoft = document.getElementById('row-relief-softness');
+    if (rowSoft) rowSoft.style.opacity = r.enableShadows !== false ? '1' : '0.45';
+
+    const tRelContours = document.getElementById('studio-toggle-relief-contours');
+    if (tRelContours) tRelContours.checked = !!appState.reliefShowContours;
+}
+
+function getCoverDrawRect(mapX, mapY, mapW, mapH, data, format) {
+    let sourceRatio = (data && data.sourceRatio) || 0;
+    if (!sourceRatio && data && data.bbox && data.bbox.uVec && data.bbox.vVec) {
+        const uw = Math.hypot(data.bbox.uVec.x, data.bbox.uVec.y);
+        const vh = Math.hypot(data.bbox.vVec.x, data.bbox.vVec.y);
+        if (uw > 0 && vh > 0) sourceRatio = uw / vh;
+    }
+    if (!sourceRatio && data && data.rasterCanvas && data.mapW && data.mapH) {
+        sourceRatio = data.mapW / data.mapH;
+    }
+    if (!sourceRatio) {
+        sourceRatio = (format && format.ratio) || (mapW / Math.max(1, mapH));
+    }
+
+    const targetRatio = mapW / Math.max(1, mapH);
+    let drawW, drawH, drawX, drawY;
+    if (targetRatio > sourceRatio) {
+        drawW = mapW;
+        drawH = mapW / sourceRatio;
+        drawX = mapX;
+        drawY = mapY + (mapH - drawH) * 0.5;
+    } else {
+        drawH = mapH;
+        drawW = mapH * sourceRatio;
+        drawX = mapX + (mapW - drawW) * 0.5;
+        drawY = mapY;
+    }
+    return { drawX, drawY, drawW, drawH, sourceRatio };
+}
+
+function getPosterLayoutMetrics(canvasW, canvasH, layout) {
+    let mapX = 0, mapY = 0, mapW = canvasW, mapH = canvasH;
+    let marginX = 0, marginY = 0, cartoucheH = 0;
+
+    if (layout === 'poster') {
+        marginX = Math.round(canvasW * 0.045);
+        marginY = Math.round(canvasH * 0.045);
+        cartoucheH = computePosterCartoucheHeight(layout, canvasW, canvasH);
+        mapX = marginX;
+        mapY = marginY;
+        mapW = canvasW - (marginX * 2);
+        mapH = canvasH - (marginY * 2) - cartoucheH;
+    } else if (layout === 'poster-fullbleed') {
+        cartoucheH = computePosterCartoucheHeight(layout, canvasW, canvasH);
+        mapX = 0;
+        mapY = 0;
+        mapW = canvasW;
+        mapH = canvasH - cartoucheH;
+    } else if (layout === 'minimal') {
+        marginX = Math.round(canvasW * 0.035);
+        marginY = Math.round(canvasH * 0.035);
+    }
+
+    return { mapX, mapY, mapW, mapH, marginX, marginY, cartoucheH };
+}
+
+function renderWaterLayerOnCanvas(ctx, data, mapX, mapY, mapW, mapH, canvasW, format, colors) {
+    const previewBaseW = (format.ratio >= 1 ? 1800 : Math.round(1800 * format.ratio));
+    const scaleRatio = canvasW / previewBaseW;
+    const waterColorToUse = colors.water || colors.waterFillColor || colors.waterColor || '#181F29';
+
+    if (appState.showWaterBodies && data.waterBodies && data.waterBodies.length > 0 && waterColorToUse && waterColorToUse !== 'transparent') {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(mapX, mapY, mapW, mapH);
+        ctx.clip();
+        ctx.fillStyle = waterColorToUse;
+        ctx.beginPath();
+        for (const poly of data.waterBodies) {
+            if (!poly.points || poly.points.length < 3) continue;
+            ctx.moveTo(mapX + poly.points[0].x * mapW, mapY + poly.points[0].y * mapH);
+            for (let i = 1; i < poly.points.length; i++) {
+                ctx.lineTo(mapX + poly.points[i].x * mapW, mapY + poly.points[i].y * mapH);
+            }
+            ctx.closePath();
+        }
+        ctx.fill();
+
+        const hasDistinctOutline = colors.waterColor && colors.waterColor !== 'transparent' && colors.waterColor !== waterColorToUse;
+        ctx.strokeStyle = hasDistinctOutline ? colors.waterColor : waterColorToUse;
+        ctx.lineWidth = hasDistinctOutline
+            ? Math.max(0.6, ((colors.waterWidth || 2.4) * 0.4) * scaleRatio)
+            : Math.max(0.65, 0.75 * scaleRatio);
+        ctx.lineJoin = 'round';
+        ctx.stroke();
+        ctx.restore();
+    }
+
+    if (appState.showWaterways && data.waterways && data.waterways.length > 0 && waterColorToUse && waterColorToUse !== 'transparent') {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(mapX, mapY, mapW, mapH);
+        ctx.clip();
+        ctx.strokeStyle = waterColorToUse;
+        ctx.lineWidth = Math.max(0.8, ((colors.waterWidth || 2.4) * 0.85) * scaleRatio);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.globalAlpha = 0.90;
+        ctx.beginPath();
+        for (const way of data.waterways) {
+            if (!way.points || way.points.length < 2) continue;
+            ctx.moveTo(mapX + way.points[0].x * mapW, mapY + way.points[0].y * mapH);
+            for (let i = 1; i < way.points.length; i++) {
+                ctx.lineTo(mapX + way.points[i].x * mapW, mapY + way.points[i].y * mapH);
+            }
+        }
+        ctx.stroke();
+        ctx.restore();
+    }
+}
+
+function renderRoadsLayerOnCanvas(ctx, data, mapX, mapY, mapW, mapH, canvasW, format, colors, mapBg) {
+    const previewBaseW = (format.ratio >= 1 ? 1800 : Math.round(1800 * format.ratio));
+    const scaleRatio = canvasW / previewBaseW;
+    const primaryColor = colors.primary || colors.roadsMajorColor || '#E5C158';
+    const secondaryColor = colors.secondary || colors.roadsMinorColor || '#A68938';
+
+    if (appState.showRoadsMinor && data.roadsMinor && data.roadsMinor.length > 0) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(mapX, mapY, mapW, mapH);
+        ctx.clip();
+        ctx.strokeStyle = secondaryColor;
+        ctx.lineWidth = Math.max(0.35, ((colors.roadsMinorWidth || 0.8) * 0.75) * scaleRatio);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.globalAlpha = 0.90;
+        ctx.beginPath();
+        for (const way of data.roadsMinor) {
+            if (!way.points || way.points.length < 2) continue;
+            ctx.moveTo(mapX + way.points[0].x * mapW, mapY + way.points[0].y * mapH);
+            for (let i = 1; i < way.points.length; i++) {
+                ctx.lineTo(mapX + way.points[i].x * mapW, mapY + way.points[i].y * mapH);
+            }
+        }
+        ctx.stroke();
+        ctx.restore();
+    }
+
+    if (appState.showRoadsMajor && data.roadsMajor && data.roadsMajor.length > 0) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(mapX, mapY, mapW, mapH);
+        ctx.clip();
+        ctx.strokeStyle = primaryColor;
+        ctx.lineWidth = Math.max(1.0, (colors.roadsMajorWidth || 2.0) * scaleRatio);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.globalAlpha = 0.90;
+        ctx.beginPath();
+        for (const way of data.roadsMajor) {
+            if (!way.points || way.points.length < 2) continue;
+            ctx.moveTo(mapX + way.points[0].x * mapW, mapY + way.points[0].y * mapH);
+            for (let i = 1; i < way.points.length; i++) {
+                ctx.lineTo(mapX + way.points[i].x * mapW, mapY + way.points[i].y * mapH);
+            }
+        }
+        ctx.stroke();
+        ctx.restore();
+    }
+
+    if (appState.showMotorways && data.motorways && data.motorways.length > 0) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(mapX, mapY, mapW, mapH);
+        ctx.clip();
+        ctx.strokeStyle = primaryColor;
+        ctx.lineWidth = Math.max(1.6, ((colors.roadsMajorWidth || 2.0) * 1.45) * scaleRatio);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.globalAlpha = 1.0;
+        if (mapBg && mapBg !== 'transparent' && isColorDark(mapBg)) {
+            ctx.shadowColor = primaryColor;
+            ctx.shadowBlur = Math.round(4 * scaleRatio);
+        }
+        ctx.beginPath();
+        for (const way of data.motorways) {
+            if (!way.points || way.points.length < 2) continue;
+            ctx.moveTo(mapX + way.points[0].x * mapW, mapY + way.points[0].y * mapH);
+            for (let i = 1; i < way.points.length; i++) {
+                ctx.lineTo(mapX + way.points[i].x * mapW, mapY + way.points[i].y * mapH);
+            }
+        }
+        ctx.stroke();
+        ctx.restore();
+    }
+}
+
+function renderContoursLayerOnCanvas(ctx, data, mapX, mapY, mapW, mapH, canvasW, font, format, colors, { subtleReliefOverlay = false } = {}) {
+    if (!data.contours || data.contours.length === 0) return;
+    const previewBaseW = (format.ratio >= 1 ? 1800 : Math.round(1800 * format.ratio));
+    const scaleRatio = canvasW / previewBaseW;
+    const cScaleX = mapW / Math.max(1, (data.contourGridW || data.gridW) - 1);
+    const cScaleY = mapH / Math.max(1, (data.contourGridH || data.gridH) - 1);
+    const step = appState.contourStep || 50;
+    const multiplier = appState.majorMultiplier !== undefined ? appState.majorMultiplier : 4;
+
+    if (subtleReliefOverlay || appState.showContours) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(mapX, mapY, mapW, mapH);
+        ctx.clip();
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = subtleReliefOverlay
+            ? (colors.majorColor || appState.relief.highlightColor || '#FFFFFF')
+            : colors.minorColor;
+        ctx.lineWidth = Math.max(subtleReliefOverlay ? 0.7 : 0.5, (colors.minorWidth !== undefined ? colors.minorWidth : 0.85) * scaleRatio);
+        ctx.globalAlpha = subtleReliefOverlay ? 0.42 : 0.90;
+        ctx.beginPath();
+        for (const c of data.contours) {
+            if (subtleReliefOverlay || !isContourMajor(c, step, multiplier)) {
+                for (const poly of c.polylines) {
+                    const sm = smoothPolyline(poly, appState.smoothingLevel);
+                    if (sm.length < 2) continue;
+                    ctx.moveTo(mapX + sm[0][0] * cScaleX, mapY + sm[0][1] * cScaleY);
+                    for (let i = 1; i < sm.length; i++) {
+                        ctx.lineTo(mapX + sm[i][0] * cScaleX, mapY + sm[i][1] * cScaleY);
+                    }
+                }
+            }
+        }
+        ctx.stroke();
+        ctx.restore();
+    }
+
+    if (subtleReliefOverlay || appState.showMajorContours) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(mapX, mapY, mapW, mapH);
+        ctx.clip();
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = subtleReliefOverlay
+            ? (colors.majorColor || appState.relief.highlightColor || '#FFFFFF')
+            : colors.majorColor;
+        ctx.lineWidth = Math.max(1.1, (colors.majorWidth !== undefined ? colors.majorWidth : 1.7) * scaleRatio);
+        ctx.globalAlpha = subtleReliefOverlay ? 0.68 : 1.0;
+        ctx.beginPath();
+        for (const c of data.contours) {
+            if (isContourMajor(c, step, multiplier)) {
+                for (const poly of c.polylines) {
+                    const sm = smoothPolyline(poly, appState.smoothingLevel);
+                    if (sm.length < 2) continue;
+                    ctx.moveTo(mapX + sm[0][0] * cScaleX, mapY + sm[0][1] * cScaleY);
+                    for (let i = 1; i < sm.length; i++) {
+                        ctx.lineTo(mapX + sm[i][0] * cScaleX, mapY + sm[i][1] * cScaleY);
+                    }
+                }
+            }
+        }
+        ctx.stroke();
+        ctx.restore();
+    }
+
+    if (!subtleReliefOverlay && appState.showContourLabels && data.contourLabels && data.contourLabels.length > 0) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(mapX, mapY, mapW, mapH);
+        ctx.clip();
+        const fontSize = Math.max(8.5, Math.round(canvasW * 0.0062));
+        ctx.font = `600 ${fontSize}px '${font}', sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        const labelPadBg = (colors.bg && colors.bg !== 'transparent' && !colors.isTransparent && !data.hasRelief);
+
+        for (const l of data.contourLabels) {
+            const px = mapX + l.gridX * cScaleX;
+            const py = mapY + l.gridY * cScaleY;
+            if (px < mapX - 5 || px > mapX + mapW + 5 || py < mapY - 5 || py > mapY + mapH + 5) continue;
+            ctx.save();
+            ctx.translate(px, py);
+            ctx.rotate(l.angle);
+            const tw = ctx.measureText(l.altText).width;
+            if (labelPadBg) {
+                ctx.fillStyle = colors.bg;
+                ctx.fillRect(-tw / 2 - 4, -fontSize / 2 - 2, tw + 8, fontSize + 4);
+            } else {
+                ctx.strokeStyle = isColorDark(colors.majorColor || '#ffffff') ? 'rgba(255,255,255,0.85)' : 'rgba(0,0,0,0.75)';
+                ctx.lineWidth = 3;
+                ctx.strokeText(l.altText, 0, 0);
+            }
+            ctx.fillStyle = colors.majorColor || colors.textColor;
+            ctx.fillText(l.altText, 0, 0);
+            ctx.restore();
+        }
+        ctx.restore();
+    }
+}
+
+function getFilteredCities(cities) {
+    if (!cities || cities.length === 0) return [];
+    const level = appState.citiesLevel || 'villages';
+    if (level === 'all') return cities.slice(0, 45);
+
+    const filtered = cities.filter(c => {
+        if (!c) return false;
+        const t = (c.type || '').toLowerCase();
+        const pop = c.population || 0;
+        const score = c.score || 0;
+
+        if (level === 'major') {
+            return t === 'city' || pop >= 30000 || score >= 4;
+        }
+        if (level === 'towns') {
+            return t === 'city' || t === 'town' || pop >= 2500 || score >= 2;
+        }
+        // 'villages' : exclut les quartiers / micro-lieux-dits urbains
+        return t !== 'suburb' && t !== 'quarter' && t !== 'neighbourhood' && t !== 'hamlet' && t !== 'isolated_dwelling';
+    });
+
+    const maxCount = level === 'major' ? 12 : (level === 'towns' ? 20 : 28);
+    if (filtered.length === 0 && level !== 'villages') {
+        return cities.slice(0, Math.min(8, maxCount));
+    }
+    return filtered.slice(0, maxCount);
+}
+
+function renderToponymyLayersOnCanvas(ctx, data, drawX, drawY, drawW, drawH, canvasW, colors, layout, clipBounds = null) {
+    const occupiedBoxes = [];
+    const clipX = clipBounds ? clipBounds.mapX : drawX;
+    const clipY = clipBounds ? clipBounds.mapY : drawY;
+    const clipW = clipBounds ? clipBounds.mapW : drawW;
+    const clipH = clipBounds ? clipBounds.mapH : drawH;
+    const customBounds = { minX: clipX + 4, minY: clipY + 4, maxX: clipX + clipW - 4, maxY: clipY + clipH - 4 };
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(clipX, clipY, clipW, clipH);
+    ctx.clip();
+
+    if (appState.showPeaks && data.grid && data.peaks && data.peaks.length > 0) {
+        const scaleX = drawW / Math.max(1, data.gridW - 1);
+        const scaleY = drawH / Math.max(1, data.gridH - 1);
+        drawMountainPeaksOnCanvas(ctx, data.peaks, drawX, drawY, scaleX, scaleY, canvasW, {
+            peakColor: colors.peaksColor,
+            textColor: colors.textColor,
+            bg: colors.isTransparent ? 'transparent' : colors.bg
+        }, clipW, clipH, occupiedBoxes, customBounds);
+    }
+
+    const filteredCities = getFilteredCities(data.cities);
+    if (appState.showLabels && layout !== 'pure' && filteredCities.length > 0) {
+        const cityScaleX = data.gridW ? (drawW / Math.max(1, data.gridW - 1)) : (drawW / 1000);
+        const cityScaleY = data.gridH ? (drawH / Math.max(1, data.gridH - 1)) : (drawH / 1000);
+        drawCitiesOnCanvas(ctx, filteredCities, drawX, drawY, cityScaleX, cityScaleY, canvasW, {
+            textColor: colors.citiesColor || '#ffffff',
+            bg: colors.isTransparent ? 'transparent' : colors.bg
+        }, clipW, clipH, occupiedBoxes, customBounds);
+    }
+
+    ctx.restore();
+}
+
+function renderStudioNonReliefLayers(ctx, data, metrics, canvasW, canvasH, format, colors, font, layout, mapBg) {
+    const { mapX, mapY, mapW, mapH, marginX, marginY, cartoucheH } = metrics;
+    const { drawX, drawY, drawW, drawH } = getCoverDrawRect(mapX, mapY, mapW, mapH, data, format);
+    const mode = data.mode;
+    const isRoads = mode === 'roads';
+    const isRelief = mode === 'relief';
+    const isMix = mode === 'mix';
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(mapX, mapY, mapW, mapH);
+    ctx.clip();
+
+    if (mode === 'raster') {
+        if (data.rasterCanvas) {
+            ctx.drawImage(data.rasterCanvas, drawX, drawY, drawW, drawH);
+        }
+    } else {
+        if (isRoads || (isMix && data.hasWater)) {
+            renderWaterLayerOnCanvas(ctx, data, drawX, drawY, drawW, drawH, canvasW, format, colors);
+        }
+
+        const hasFullContours = (mode === 'vector') || (isMix && data.hasContours);
+        const hasOptionalContours = (isRelief || (isMix && !data.hasContours && data.grid)) && appState.reliefShowContours;
+        if (hasFullContours) {
+            renderContoursLayerOnCanvas(ctx, data, drawX, drawY, drawW, drawH, canvasW, font, format, colors, { subtleReliefOverlay: false });
+        } else if (hasOptionalContours) {
+            ensureReliefContoursComputed();
+            renderContoursLayerOnCanvas(ctx, data, drawX, drawY, drawW, drawH, canvasW, font, format, colors, { subtleReliefOverlay: true });
+        }
+
+        if (isRoads || (isMix && data.hasRoads)) {
+            renderRoadsLayerOnCanvas(ctx, data, drawX, drawY, drawW, drawH, canvasW, format, colors, mapBg);
+        }
+
+        renderToponymyLayersOnCanvas(ctx, data, drawX, drawY, drawW, drawH, canvasW, colors, layout, { mapX, mapY, mapW, mapH });
+    }
+
+    ctx.restore();
+
+    drawStudioPosterDecorations(ctx, data, mapX, mapY, mapW, mapH, marginX, marginY, cartoucheH, canvasW, canvasH, layout, colors, format, { drawX, drawY, drawW, drawH });
 }
 
 function renderStudioPreview(exportResolution = null) {
@@ -5732,7 +7317,6 @@ function renderStudioPreview(exportResolution = null) {
     const layout = appState.layoutMode;
     const data = appState.compiledData;
 
-    // Fond 1 : Fond global de l'affiche (bords, cartouche, texte)
     if (!colors.isTransparent && colors.bg !== 'transparent') {
         ctx.fillStyle = colors.bg;
         ctx.fillRect(0, 0, canvasW, canvasH);
@@ -5740,34 +7324,10 @@ function renderStudioPreview(exportResolution = null) {
         ctx.clearRect(0, 0, canvasW, canvasH);
     }
 
-    // Marges et calcul surface carte
-    let mapX = 0, mapY = 0, mapW = canvasW, mapH = canvasH;
-    let marginX = 0, marginY = 0, cartoucheH = 0;
+    const metrics = getPosterLayoutMetrics(canvasW, canvasH, layout);
+    const { mapX, mapY, mapW, mapH } = metrics;
+    const cover = getCoverDrawRect(mapX, mapY, mapW, mapH, data, format);
 
-    if (layout === 'poster') {
-        marginX = Math.round(canvasW * 0.045);
-        marginY = Math.round(canvasH * 0.045);
-        cartoucheH = computePosterCartoucheHeight(layout, canvasW, canvasH);
-        mapX = marginX;
-        mapY = marginY;
-        mapW = canvasW - (marginX * 2);
-        mapH = canvasH - (marginY * 2) - cartoucheH;
-    } else if (layout === 'poster-fullbleed') {
-        cartoucheH = computePosterCartoucheHeight(layout, canvasW, canvasH);
-        mapX = 0;
-        mapY = 0;
-        mapW = canvasW;
-        mapH = canvasH - cartoucheH;
-    } else if (layout === 'minimal') {
-        marginX = Math.round(canvasW * 0.035);
-        marginY = Math.round(canvasH * 0.035);
-        mapX = 0;
-        mapY = 0;
-        mapW = canvasW;
-        mapH = canvasH;
-    }
-
-    // Fond 2 : Fond specifique de la carte sous les lignes (si dissocie ou transparent)
     const mapBg = colors.mapBg || colors.bg;
     const isMapTrans = colors.isMapTransparent || mapBg === 'transparent';
     if (isMapTrans) {
@@ -5777,307 +7337,52 @@ function renderStudioPreview(exportResolution = null) {
         ctx.fillRect(mapX, mapY, mapW, mapH);
     }
 
-    if (data.mode === 'raster') {
-        // --- RENDU MODE DALLES RASTER (CARTE RANDO) ---
-        if (data.rasterCanvas) {
-            ctx.save();
-            ctx.beginPath();
-            ctx.rect(mapX, mapY, mapW, mapH);
-            ctx.clip();
-            ctx.drawImage(data.rasterCanvas, mapX, mapY, mapW, mapH);
-            ctx.restore();
-        }
-    } else if (data.mode === 'roads') {
-        // --- RENDU MODE ROUTES & FLEUVES (PLAN URBAIN D'ART) ---
-        const previewBaseW = (format.ratio >= 1 ? 1800 : Math.round(1800 * format.ratio));
-        const scaleRatio = canvasW / previewBaseW;
-        const waterColorToUse = colors.water || colors.waterFillColor || colors.waterColor || '#181F29';
-        const primaryColor = colors.primary || colors.roadsMajorColor || '#E5C158';
-        const secondaryColor = colors.secondary || colors.roadsMinorColor || '#A68938';
-
-        // 1. CALQUE WATER (Fleuves & Eau) — au-dessus du fond (bg) et en dessous des rues
-        // Surfaces aquatiques (Fleuves larges, lacs, mers, bassins)
-        if (appState.showWaterBodies && data.waterBodies && data.waterBodies.length > 0) {
-            ctx.save();
-            ctx.beginPath();
-            ctx.rect(mapX, mapY, mapW, mapH);
-            ctx.clip();
-            if (waterColorToUse && waterColorToUse !== 'transparent') {
-                ctx.fillStyle = waterColorToUse;
-                ctx.beginPath();
-                for (const poly of data.waterBodies) {
-                    if (!poly.points || poly.points.length < 3) continue;
-                    ctx.moveTo(mapX + poly.points[0].x * mapW, mapY + poly.points[0].y * mapH);
-                    for (let i = 1; i < poly.points.length; i++) {
-                        ctx.lineTo(mapX + poly.points[i].x * mapW, mapY + poly.points[i].y * mapH);
-                    }
-                    ctx.closePath();
-                }
-                ctx.fill();
-
-                if (colors.waterColor && colors.waterColor !== 'transparent' && colors.waterColor !== waterColorToUse) {
-                    ctx.strokeStyle = colors.waterColor;
-                    ctx.lineWidth = Math.max(0.6, ((colors.waterWidth || 2.4) * 0.4) * scaleRatio);
-                    ctx.lineJoin = 'round';
-                    ctx.stroke();
-                }
+    const shouldRenderRelief = data.grid && (data.mode === 'relief' || (data.mode === 'mix' && data.hasRelief && appState.showReliefLayer !== false));
+    if (shouldRenderRelief) {
+        const renderer = getReliefRenderer();
+        if (renderer) {
+            if (renderer._lastElevationPayload !== data) {
+                renderer.setElevationData(data);
             }
-            ctx.restore();
-        }
-
-        // Cours d'eau linéaires (Affluents, ruisseaux, canaux)
-        if (appState.showWaterways && data.waterways && data.waterways.length > 0) {
+            const rotDeg = (data.bbox && data.bbox.rotationDeg) || 0;
+            const effectiveAzimuth = (((appState.relief.azimuth || 315) - rotDeg) % 360 + 360) % 360;
+            const effectiveAlphaMode = (isMapTrans && appState.relief.alphaMode === 0) ? 1 : appState.relief.alphaMode;
             ctx.save();
             ctx.beginPath();
             ctx.rect(mapX, mapY, mapW, mapH);
             ctx.clip();
-            ctx.strokeStyle = waterColorToUse;
-            ctx.lineWidth = Math.max(0.8, ((colors.waterWidth || 2.4) * 0.85) * scaleRatio);
-            ctx.lineCap = 'round';
-            ctx.lineJoin = 'round';
-            ctx.globalAlpha = 0.90;
-            ctx.beginPath();
-            for (const way of data.waterways) {
-                if (!way.points || way.points.length < 2) continue;
-                ctx.moveTo(mapX + way.points[0].x * mapW, mapY + way.points[0].y * mapH);
-                for (let i = 1; i < way.points.length; i++) {
-                    ctx.lineTo(mapX + way.points[i].x * mapW, mapY + way.points[i].y * mapH);
-                }
-            }
-            ctx.stroke();
+            renderer.renderToCanvas2D(ctx, cover.drawX, cover.drawY, cover.drawW, cover.drawH, {
+                ...appState.relief,
+                azimuth: effectiveAzimuth,
+                alphaMode: effectiveAlphaMode,
+                compositeOperation: appState.relief.blendMode || 'source-over',
+                shadowSteps: exportResolution ? 96 : 56
+            });
             ctx.restore();
-        }
-
-        // 2. RUES SECONDAIRES & LOCALES (secondary) — au-dessus de l'eau
-        if (appState.showRoadsMinor && data.roadsMinor && data.roadsMinor.length > 0) {
-            ctx.save();
-            ctx.beginPath();
-            ctx.rect(mapX, mapY, mapW, mapH);
-            ctx.clip();
-            ctx.strokeStyle = secondaryColor;
-            ctx.lineWidth = Math.max(0.35, ((colors.roadsMinorWidth || 0.8) * 0.75) * scaleRatio);
-            ctx.lineCap = 'round';
-            ctx.lineJoin = 'round';
-            ctx.globalAlpha = 0.90;
-            ctx.beginPath();
-            for (const way of data.roadsMinor) {
-                if (!way.points || way.points.length < 2) continue;
-                ctx.moveTo(mapX + way.points[0].x * mapW, mapY + way.points[0].y * mapH);
-                for (let i = 1; i < way.points.length; i++) {
-                    ctx.lineTo(mapX + way.points[i].x * mapW, mapY + way.points[i].y * mapH);
-                }
-            }
-            ctx.stroke();
-            ctx.restore();
-        }
-
-        // 3. ROUTES PRINCIPALES & BOULEVARDS (primary)
-        if (appState.showRoadsMajor && data.roadsMajor && data.roadsMajor.length > 0) {
-            ctx.save();
-            ctx.beginPath();
-            ctx.rect(mapX, mapY, mapW, mapH);
-            ctx.clip();
-            ctx.strokeStyle = primaryColor;
-            ctx.lineWidth = Math.max(1.0, (colors.roadsMajorWidth || 2.0) * scaleRatio);
-            ctx.lineCap = 'round';
-            ctx.lineJoin = 'round';
-            ctx.globalAlpha = 0.90;
-            ctx.beginPath();
-            for (const way of data.roadsMajor) {
-                if (!way.points || way.points.length < 2) continue;
-                ctx.moveTo(mapX + way.points[0].x * mapW, mapY + way.points[0].y * mapH);
-                for (let i = 1; i < way.points.length; i++) {
-                    ctx.lineTo(mapX + way.points[i].x * mapW, mapY + way.points[i].y * mapH);
-                }
-            }
-            ctx.stroke();
-            ctx.restore();
-        }
-
-        // 4. AUTOROUTES & VOIES EXPRESS (primary)
-        if (appState.showMotorways && data.motorways && data.motorways.length > 0) {
-            ctx.save();
-            ctx.beginPath();
-            ctx.rect(mapX, mapY, mapW, mapH);
-            ctx.clip();
-            ctx.strokeStyle = primaryColor;
-            ctx.lineWidth = Math.max(1.6, ((colors.roadsMajorWidth || 2.0) * 1.45) * scaleRatio);
-            ctx.lineCap = 'round';
-            ctx.lineJoin = 'round';
-            ctx.globalAlpha = 1.0;
-            if (isColorDark(mapBg)) {
-                ctx.shadowColor = primaryColor;
-                ctx.shadowBlur = Math.round(4 * scaleRatio);
-            }
-            ctx.beginPath();
-            for (const way of data.motorways) {
-                if (!way.points || way.points.length < 2) continue;
-                ctx.moveTo(mapX + way.points[0].x * mapW, mapY + way.points[0].y * mapH);
-                for (let i = 1; i < way.points.length; i++) {
-                    ctx.lineTo(mapX + way.points[i].x * mapW, mapY + way.points[i].y * mapH);
-                }
-            }
-            ctx.stroke();
-            ctx.restore();
-        }
-
-        // 6. Communes et quartiers dans le Studio
-        if (appState.showLabels && layout !== 'pure' && data.cities && data.cities.length > 0) {
-            const scaleX = mapW / 1000;
-            const scaleY = mapH / 1000;
-            const themeMock = {
-                textColor: colors.citiesColor || '#ffffff',
-                bg: colors.isTransparent ? 'transparent' : colors.bg
-            };
-            drawCitiesOnCanvas(ctx, data.cities, mapX, mapY, scaleX, scaleY, canvasW, themeMock, mapW, mapH);
-        }
-    } else {
-        // --- RENDU MODE VECTORIEL (COURBES DEM & TOPONYMIE) ---
-        const scaleX = mapW / Math.max(1, data.gridW - 1);
-        const scaleY = mapH / Math.max(1, data.gridH - 1);
-
-        const multiplier = appState.majorMultiplier !== undefined ? appState.majorMultiplier : 4;
-        const step = appState.contourStep || 50;
-
-        // Ombrage 3D du relief
-        if (appState.showHillshade && layout !== 'pure' && !colors.isTransparent && data.hsCanvas) {
-            ctx.save();
-            ctx.beginPath();
-            ctx.rect(mapX, mapY, mapW, mapH);
-            ctx.clip();
-            ctx.globalAlpha = 0.26;
-            const isDarkBg = isColorDark(colors.bg);
-            ctx.globalCompositeOperation = isDarkBg ? 'screen' : 'multiply';
-            ctx.drawImage(data.hsCanvas, mapX, mapY, mapW, mapH);
-            ctx.restore();
-        }
-
-        const previewBaseW = (format.ratio >= 1 ? 1800 : Math.round(1800 * format.ratio));
-        const scaleRatio = canvasW / previewBaseW;
-
-        // Courbes secondaires (fines et discretes)
-        if (appState.showContours && data.contours) {
-            ctx.save();
-            ctx.beginPath();
-            ctx.rect(mapX, mapY, mapW, mapH);
-            ctx.clip();
-            ctx.lineCap = 'round';
-            ctx.lineJoin = 'round';
-            ctx.strokeStyle = colors.minorColor;
-            ctx.lineWidth = Math.max(0.5, (colors.minorWidth !== undefined ? colors.minorWidth : 0.8) * scaleRatio);
-            ctx.globalAlpha = 0.90;
-
-            ctx.beginPath();
-            for (const c of data.contours) {
-                if (!isContourMajor(c, step, multiplier)) {
-                    for (const poly of c.polylines) {
-                        const sm = smoothPolyline(poly, appState.smoothingLevel);
-                        if (sm.length < 2) continue;
-                        ctx.moveTo(mapX + sm[0][0] * scaleX, mapY + sm[0][1] * scaleY);
-                        for (let i = 1; i < sm.length; i++) {
-                            ctx.lineTo(mapX + sm[i][0] * scaleX, mapY + sm[i][1] * scaleY);
-                        }
-                    }
-                }
-            }
-            ctx.stroke();
-            ctx.restore();
-        }
-
-        // Courbes maitresses (renforcees et nettes)
-        if (appState.showMajorContours && data.contours) {
-            ctx.save();
-            ctx.beginPath();
-            ctx.rect(mapX, mapY, mapW, mapH);
-            ctx.clip();
-            ctx.lineCap = 'round';
-            ctx.lineJoin = 'round';
-            ctx.strokeStyle = colors.majorColor;
-            ctx.lineWidth = Math.max(1.2, (colors.majorWidth !== undefined ? colors.majorWidth : 1.8) * scaleRatio);
-            ctx.globalAlpha = 1.0;
-
-            ctx.beginPath();
-            for (const c of data.contours) {
-                if (isContourMajor(c, step, multiplier)) {
-                    for (const poly of c.polylines) {
-                        const sm = smoothPolyline(poly, appState.smoothingLevel);
-                        if (sm.length < 2) continue;
-                        ctx.moveTo(mapX + sm[0][0] * scaleX, mapY + sm[0][1] * scaleY);
-                        for (let i = 1; i < sm.length; i++) {
-                            ctx.lineTo(mapX + sm[i][0] * scaleX, mapY + sm[i][1] * scaleY);
-                        }
-                    }
-                }
-            }
-            ctx.stroke();
-            ctx.restore();
-        }
-
-        // Cotes d'altitudes sur les courbes maitresses
-        if (appState.showContourLabels && data.contourLabels) {
-            ctx.save();
-            ctx.beginPath();
-            ctx.rect(mapX, mapY, mapW, mapH);
-            ctx.clip();
-
-            const fontSize = Math.max(8.5, Math.round(canvasW * 0.0062));
-            ctx.font = `600 ${fontSize}px '${font}', sans-serif`;
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-
-            for (const l of data.contourLabels) {
-                const px = mapX + l.gridX * scaleX;
-                const py = mapY + l.gridY * scaleY;
-                if (px < mapX - 5 || px > mapX + mapW + 5 || py < mapY - 5 || py > mapY + mapH + 5) continue;
-
-                ctx.save();
-                ctx.translate(px, py);
-                ctx.rotate(l.angle);
-
-                const tw = ctx.measureText(l.altText).width;
-                if (!colors.isTransparent && colors.bg !== 'transparent') {
-                    ctx.fillStyle = colors.bg;
-                    ctx.fillRect(-tw / 2 - 4, -fontSize / 2 - 2, tw + 8, fontSize + 4);
-                } else {
-                    ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
-                    ctx.lineWidth = 3;
-                    ctx.strokeText(l.altText, 0, 0);
-                }
-
-                ctx.fillStyle = colors.majorColor || colors.textColor;
-                ctx.fillText(l.altText, 0, 0);
-                ctx.restore();
-            }
-            ctx.restore();
-        }
-
-        // Sommets et pics (avec masque bord haut)
-        if (appState.showPeaks && data.peaks && data.peaks.length > 0) {
-            const themeMock = {
-                peakColor: colors.peaksColor,
-                textColor: colors.textColor,
-                bg: colors.isTransparent ? 'transparent' : colors.bg
-            };
-            drawMountainPeaksOnCanvas(ctx, data.peaks, mapX, mapY, scaleX, scaleY, canvasW, themeMock, mapW, mapH);
-        }
-
-        // Villes & Communes (avec masque bord droit)
-        if (appState.showLabels && layout !== 'pure' && data.cities && data.cities.length > 0) {
-            const themeMock = {
-                textColor: colors.citiesColor,
-                bg: colors.isTransparent ? 'transparent' : colors.bg
-            };
-            drawCitiesOnCanvas(ctx, data.cities, mapX, mapY, scaleX, scaleY, canvasW, themeMock, mapW, mapH);
         }
     }
 
-    // Tracé GPX / Strava superposé sur la carte (tous modes : Iso Topo, Carte Rando IGN, Routes & Fleuves)
+    renderStudioNonReliefLayers(ctx, data, metrics, canvasW, canvasH, format, colors, font, layout, mapBg);
+
+    if (exportResolution) {
+        return targetCanvas;
+    } else {
+        adjustStudioCanvasFit();
+    }
+}
+
+function drawStudioPosterDecorations(ctx, data, mapX, mapY, mapW, mapH, marginX, marginY, cartoucheH, canvasW, canvasH, layout, colors, format, coverRect = null) {
     const gpxBBox = (data && data.bbox) || appState.currentBBox;
     if (appState.gpxTrack && appState.showGpxTrack && gpxBBox) {
-        drawGpxTrackOnCanvas(ctx, gpxBBox, mapX, mapY, mapW, mapH, canvasW, format);
+        const gRect = coverRect || getCoverDrawRect(mapX, mapY, mapW, mapH, data, format);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(mapX, mapY, mapW, mapH);
+        ctx.clip();
+        drawGpxTrackOnCanvas(ctx, gpxBBox, gRect.drawX, gRect.drawY, gRect.drawW, gRect.drawH, canvasW, format);
+        ctx.restore();
     }
 
-    // Cartouche ou Minimal Éditorial ou Plein Bord
     if (layout === 'poster') {
         const themeMock = {
             textColor: colors.textColor,
@@ -6098,12 +7403,6 @@ function renderStudioPreview(exportResolution = null) {
             bg: colors.isTransparent ? 'transparent' : colors.bg
         };
         drawMinimalEditorialLayout(ctx, marginX, marginY, canvasW, canvasH, themeMock);
-    }
-
-    if (exportResolution) {
-        return targetCanvas;
-    } else {
-        adjustStudioCanvasFit();
     }
 }
 
@@ -6165,6 +7464,7 @@ async function exportFromStudio(type = 'png') {
     const progressBar = document.getElementById('progress-bar-fill');
     const progressCount = document.getElementById('progress-count-label');
 
+    modal.dataset.loaderMode = (appState.compiledData && appState.compiledData.mode) || appState.activeMode || 'vector';
     modal.classList.add('show');
     stepTitle.innerText = "Génération du fichier haute résolution...";
     stepDetail.innerText = "Exportation vectorielle et rendu en cours.";
@@ -6216,7 +7516,15 @@ async function exportFromStudio(type = 'png') {
             downloadBlob(blob, `skylense-studio-${cleanTitle}.svg`);
         } else {
             let offscreenCanvas;
-            if (appState.compiledData.mode === 'raster') {
+            const colors = appState.customColors;
+            const data = appState.compiledData;
+            const renderer = getReliefRenderer();
+            const needsTiledWebGL2 = !!(renderer && data.grid && (
+                data.mode === 'relief' ||
+                (data.mode === 'mix' && data.hasRelief && appState.showReliefLayer !== false)
+            ));
+
+            if (data.mode === 'raster') {
                 offscreenCanvas = document.createElement('canvas');
                 offscreenCanvas.width = canvasW;
                 offscreenCanvas.height = canvasH;
@@ -6224,47 +7532,80 @@ async function exportFromStudio(type = 'png') {
                 oCtx.imageSmoothingEnabled = true;
                 oCtx.imageSmoothingQuality = 'high';
 
-                if (!appState.customColors.isTransparent && appState.customColors.bg !== 'transparent') {
-                    oCtx.fillStyle = appState.customColors.bg;
+                if (!colors.isTransparent && colors.bg !== 'transparent') {
+                    oCtx.fillStyle = colors.bg;
                     oCtx.fillRect(0, 0, canvasW, canvasH);
                 }
-                const mapBg = appState.customColors.mapBg || appState.customColors.bg;
-                if (!appState.customColors.isMapTransparent && mapBg !== 'transparent' && mapBg !== appState.customColors.bg) {
+                const mapBg = colors.mapBg || colors.bg;
+                if (!colors.isMapTransparent && mapBg !== 'transparent' && mapBg !== colors.bg) {
                     oCtx.fillStyle = mapBg;
                     oCtx.fillRect(mapX, mapY, mapW, mapH);
                 }
 
                 await renderRasterTilesEngine(oCtx, mapX, mapY, mapW, mapH, canvasW);
+                drawStudioPosterDecorations(oCtx, data, mapX, mapY, mapW, mapH, marginX, marginY, cartoucheH, canvasW, canvasH, layout, colors, format);
+            } else if (needsTiledWebGL2) {
+                // Export haute résolution tuilé GPU (contourne MAX_TEXTURE_SIZE / 4096px jusqu'à 50 Mpx, modes Relief & Mix)
+                offscreenCanvas = document.createElement('canvas');
+                offscreenCanvas.width = canvasW;
+                offscreenCanvas.height = canvasH;
+                const oCtx = offscreenCanvas.getContext('2d');
+                oCtx.imageSmoothingEnabled = true;
+                oCtx.imageSmoothingQuality = 'high';
 
-                const rasterGpxBBox = (appState.compiledData && appState.compiledData.bbox) || appState.currentBBox;
-                if (appState.gpxTrack && appState.showGpxTrack && rasterGpxBBox) {
-                    drawGpxTrackOnCanvas(oCtx, rasterGpxBBox, mapX, mapY, mapW, mapH, canvasW, format);
+                if (!colors.isTransparent && colors.bg !== 'transparent') {
+                    oCtx.fillStyle = colors.bg;
+                    oCtx.fillRect(0, 0, canvasW, canvasH);
+                }
+                const mapBg = colors.mapBg || colors.bg;
+                const isMapTrans = colors.isMapTransparent || mapBg === 'transparent';
+                if (isMapTrans) {
+                    oCtx.clearRect(mapX, mapY, mapW, mapH);
+                } else if (mapBg !== colors.bg || colors.isTransparent) {
+                    oCtx.fillStyle = mapBg;
+                    oCtx.fillRect(mapX, mapY, mapW, mapH);
                 }
 
-                if (layout === 'poster') {
-                    const themeMock = {
-                        textColor: appState.customColors.textColor,
-                        subtleLine: isColorDark(appState.customColors.bg) ? 'rgba(255, 255, 255, 0.22)' : 'rgba(0, 0, 0, 0.20)',
-                        bg: appState.customColors.isTransparent ? 'transparent' : appState.customColors.bg
-                    };
-                    drawPosterArtCartouche(oCtx, mapX, mapY, mapW, mapH, marginX, marginY, cartoucheH, canvasW, canvasH, themeMock);
-                } else if (layout === 'poster-fullbleed') {
-                    const themeMock = {
-                        textColor: appState.customColors.textColor,
-                        subtleLine: isColorDark(appState.customColors.bg) ? 'rgba(255, 255, 255, 0.25)' : 'rgba(0, 0, 0, 0.20)',
-                        bg: appState.customColors.isTransparent ? 'transparent' : appState.customColors.bg
-                    };
-                    drawPosterFullbleedCartouche(oCtx, mapX, mapY, mapW, mapH, cartoucheH, canvasW, canvasH, themeMock);
-                } else if (layout === 'minimal') {
-                    const themeMock = {
-                        textColor: appState.customColors.textColor,
-                        bg: appState.customColors.isTransparent ? 'transparent' : appState.customColors.bg
-                    };
-                    drawMinimalEditorialLayout(oCtx, marginX, marginY, canvasW, canvasH, themeMock);
+                if (renderer._lastElevationPayload !== data) {
+                    renderer.setElevationData(data);
                 }
+
+                stepTitle.innerText = "Rendu GPU du Relief Ombré (Tuiles HD)...";
+                const rotDeg = (data.bbox && data.bbox.rotationDeg) || 0;
+                const effectiveAzimuth = (((appState.relief.azimuth || 315) - rotDeg) % 360 + 360) % 360;
+                const effectiveAlphaMode = (isMapTrans && appState.relief.alphaMode === 0) ? 1 : appState.relief.alphaMode;
+                const cover = getCoverDrawRect(mapX, mapY, mapW, mapH, data, format);
+
+                oCtx.save();
+                oCtx.beginPath();
+                oCtx.rect(mapX, mapY, mapW, mapH);
+                oCtx.clip();
+
+                await renderer.renderTiledToCanvas2D(oCtx, cover.drawX, cover.drawY, cover.drawW, cover.drawH, {
+                    ...appState.relief,
+                    azimuth: effectiveAzimuth,
+                    alphaMode: effectiveAlphaMode,
+                    compositeOperation: appState.relief.blendMode || 'source-over',
+                    exportShadowSteps: appState.resolutionKey === '50mp' ? 112 : 96
+                }, (done, total) => {
+                    const pct = 20 + Math.round((done / total) * 65);
+                    progressBar.style.width = `${pct}%`;
+                    progressCount.innerText = `Tuile GPU ${done}/${total} (${pct}%)`;
+                    stepDetail.innerText = `Assemblage haute définition ${canvasW}×${canvasH} px sans perte...`;
+                });
+
+                oCtx.restore();
+
+                const metrics = { mapX, mapY, mapW, mapH, marginX, marginY, cartoucheH };
+                renderStudioNonReliefLayers(oCtx, data, metrics, canvasW, canvasH, format, colors, appState.fontFamily, layout, mapBg);
             } else {
                 offscreenCanvas = renderStudioPreview(appState.resolutionKey);
             }
+
+            stepTitle.innerText = "Encodage du fichier final...";
+            progressBar.style.width = '90%';
+            progressCount.innerText = "90%";
+            await new Promise(r => setTimeout(r, 20));
 
             if (type === 'pdf') {
                 const { jsPDF } = window.jspdf;
@@ -6276,16 +7617,24 @@ async function exportFromStudio(type = 'png') {
                 });
                 const pdfW = pdf.internal.pageSize.getWidth();
                 const pdfH = pdf.internal.pageSize.getHeight();
-                const imgData = offscreenCanvas.toDataURL('image/jpeg', 0.96);
-                pdf.addImage(imgData, 'JPEG', 0, 0, pdfW, pdfH);
+                const usePngForPdf = !!colors.isTransparent;
+                const imgData = usePngForPdf
+                    ? offscreenCanvas.toDataURL('image/png')
+                    : offscreenCanvas.toDataURL('image/jpeg', 0.96);
+                pdf.addImage(imgData, usePngForPdf ? 'PNG' : 'JPEG', 0, 0, pdfW, pdfH);
                 pdf.save(`skylense-studio-${cleanTitle}.pdf`);
             } else {
                 // PNG Haute Définition
-                offscreenCanvas.toBlob((blob) => {
-                    if (blob) {
-                        downloadBlob(blob, `skylense-studio-${cleanTitle}.png`);
-                    }
-                }, 'image/png');
+                await new Promise((resolve, reject) => {
+                    offscreenCanvas.toBlob((blob) => {
+                        if (blob) {
+                            downloadBlob(blob, `skylense-studio-${cleanTitle}.png`);
+                            resolve();
+                        } else {
+                            reject(new Error("Échec de l'encodage PNG haute résolution (taille mémoire dépassée sur ce navigateur)."));
+                        }
+                    }, 'image/png');
+                });
             }
         }
 
@@ -6308,47 +7657,72 @@ function setupStudioEventListeners() {
     const btnStudioTheme = document.getElementById('studio-btn-theme-toggle');
     if (btnStudioTheme) btnStudioTheme.addEventListener('click', toggleUiTheme);
 
-    // 2. Palettes prédéfinies en 1 clic (12 préréglages exacts)
+    // 2. Palettes prédéfinies en 1 clic — adaptées spécifiquement à chaque mode (Topo, Routes, Relief, Mix, Alpha neutre)
     const presetPalettes = {
         gold: {
             name: "Noir & Or",
             bg: "#121315",
-            water: "#1C1E22",
-            primary: "#C8AE72",
-            secondary: "#7C6D4B",
-            text: "#D4BE8A"
+            water: "#1C232E",
+            primary: "#D4AF37",
+            secondary: "#7D6B43",
+            text: "#DFC37E",
+            relief: { shadow: "#07080A", highlight: "#D4B66A", plainLevel: 0.16, contrast: 1.25, gamma: 1.15, alphaMode: 0 },
+            byMode: {
+                roads: { bg: "#0E1014", water: "#182433", primary: "#E2BE57", secondary: "#6E5E3D", text: "#ECD184" },
+                mix: { bg: "#101215", water: "#1A293B", primary: "#E5C362", secondary: "#917B47", text: "#ECD184", relief: { shadow: "#07080A", highlight: "#4A4130", plainLevel: 0.18, contrast: 1.22, gamma: 1.12, alphaMode: 0 } }
+            }
         },
         'gold-white': {
             name: "Or & Blanc",
             bg: "#FAF8F5",
-            water: "#E6DFD3",
+            water: "#DCE5ED",
             primary: "#9C6D05",
-            secondary: "#BFA36F",
-            text: "#1C1917"
+            secondary: "#C4A874",
+            text: "#1C1917",
+            relief: { shadow: "#684B19", highlight: "#FAF8F5", plainLevel: 0.86, contrast: 1.20, gamma: 0.85, alphaMode: 0 },
+            byMode: {
+                roads: { bg: "#FAF8F5", water: "#D2E0EC", primary: "#9C6D05", secondary: "#C8B899", text: "#1C1917" },
+                mix: { bg: "#FAF8F5", water: "#CCE0EE", primary: "#946502", secondary: "#B39660", text: "#1C1917", relief: { shadow: "#8E7751", highlight: "#FAF8F5", plainLevel: 0.87, contrast: 1.16, gamma: 0.86, alphaMode: 0 } }
+            }
         },
         'gold-navy': {
             name: "Or & Bleu Nuit",
             bg: "#0A1128",
-            water: "#162547",
+            water: "#14244A",
             primary: "#EBC454",
-            secondary: "#9E833C",
-            text: "#F5D87F"
+            secondary: "#8E773A",
+            text: "#F5D87F",
+            relief: { shadow: "#050A18", highlight: "#EBC454", plainLevel: 0.18, contrast: 1.25, gamma: 1.15, alphaMode: 0 },
+            byMode: {
+                roads: { bg: "#091024", water: "#142857", primary: "#F0C95A", secondary: "#796838", text: "#F7DC88" },
+                mix: { bg: "#091024", water: "#152C60", primary: "#F2CA58", secondary: "#9E8640", text: "#F7DC88", relief: { shadow: "#040814", highlight: "#354970", plainLevel: 0.20, contrast: 1.22, gamma: 1.12, alphaMode: 0 } }
+            }
         },
         philadelphia: {
             name: "Philadelphie",
             bg: "#182232",
-            water: "#263752",
+            water: "#263854",
             primary: "#FFFFFF",
             secondary: "#8FA3BF",
-            text: "#FFFFFF"
+            text: "#FFFFFF",
+            relief: { shadow: "#0E1520", highlight: "#D6E2F0", plainLevel: 0.22, contrast: 1.22, gamma: 1.10, alphaMode: 0 },
+            byMode: {
+                roads: { bg: "#152030", water: "#253D61", primary: "#F8FAFC", secondary: "#7D94B3", text: "#FFFFFF" },
+                mix: { bg: "#162030", water: "#294670", primary: "#FFFFFF", secondary: "#9EB2CE", text: "#FFFFFF", relief: { shadow: "#0B111B", highlight: "#4E6585", plainLevel: 0.24, contrast: 1.20, gamma: 1.08, alphaMode: 0 } }
+            }
         },
         slate: {
             name: "Ardoise",
             bg: "#1E2022",
-            water: "#2F343A",
+            water: "#2D343D",
             primary: "#F1F5F9",
             secondary: "#848D99",
-            text: "#F8FAFC"
+            text: "#F8FAFC",
+            relief: { shadow: "#111315", highlight: "#E2E8F0", plainLevel: 0.22, contrast: 1.20, gamma: 1.08, alphaMode: 0 },
+            byMode: {
+                roads: { bg: "#1A1C1E", water: "#2A3440", primary: "#F3F4F6", secondary: "#707985", text: "#FFFFFF" },
+                mix: { bg: "#1C1E20", water: "#2F3C4A", primary: "#F8FAFC", secondary: "#9BA4B0", text: "#F8FAFC", relief: { shadow: "#0E1012", highlight: "#525963", plainLevel: 0.22, contrast: 1.20, gamma: 1.08, alphaMode: 0 } }
+            }
         },
         blueprint: {
             name: "Blueprint",
@@ -6356,87 +7730,226 @@ function setupStudioEventListeners() {
             water: "#1C477D",
             primary: "#FFFFFF",
             secondary: "#7FB0EB",
-            text: "#FFFFFF"
+            text: "#FFFFFF",
+            relief: { shadow: "#081930", highlight: "#98C4F7", plainLevel: 0.20, contrast: 1.22, gamma: 1.12, alphaMode: 0 },
+            byMode: {
+                roads: { bg: "#0D2645", water: "#1A4982", primary: "#FFFFFF", secondary: "#6C9FDB", text: "#FFFFFF" },
+                mix: { bg: "#0E2747", water: "#1E518F", primary: "#FFFFFF", secondary: "#8BC0FA", text: "#FFFFFF", relief: { shadow: "#07162B", highlight: "#2E5B94", plainLevel: 0.22, contrast: 1.22, gamma: 1.10, alphaMode: 0 } }
+            }
         },
         minimal: {
             name: "Minimal",
             bg: "#FFFFFF",
-            water: "#EAEAEA",
-            primary: "#3A3A3A",
-            secondary: "#9A9A9A",
-            text: "#2E2E2E"
+            water: "#E1E6EC",
+            primary: "#262626",
+            secondary: "#949494",
+            text: "#1F1F1F",
+            relief: { shadow: "#2B3038", highlight: "#FFFFFF", plainLevel: 0.88, contrast: 1.18, gamma: 0.85, alphaMode: 0 },
+            byMode: {
+                roads: { bg: "#FFFFFF", water: "#DCE3EC", primary: "#1E1E1E", secondary: "#A3A3A3", text: "#1E1E1E" },
+                mix: { bg: "#FFFFFF", water: "#D4DFEC", primary: "#1F1F1F", secondary: "#737373", text: "#1F1F1F", relief: { shadow: "#8C9199", highlight: "#FFFFFF", plainLevel: 0.88, contrast: 1.15, gamma: 0.86, alphaMode: 0 } }
+            }
         },
         sepia: {
             name: "Sépia",
             bg: "#F4EFE6",
-            water: "#DFD3BE",
+            water: "#DAD0C1",
             primary: "#3E2F26",
-            secondary: "#877360",
-            text: "#2E221B"
+            secondary: "#8A7662",
+            text: "#2E221B",
+            relief: { shadow: "#3E2F26", highlight: "#F7F3EA", plainLevel: 0.86, contrast: 1.18, gamma: 0.86, alphaMode: 0 },
+            byMode: {
+                roads: { bg: "#F4EFE6", water: "#D6CCBA", primary: "#3A2B22", secondary: "#9E8974", text: "#2E221B" },
+                mix: { bg: "#F4EFE6", water: "#CFC3AF", primary: "#3A2B22", secondary: "#7A6754", text: "#2E221B", relief: { shadow: "#7F6C59", highlight: "#F7F3EA", plainLevel: 0.86, contrast: 1.15, gamma: 0.86, alphaMode: 0 } }
+            }
         },
         emerald: {
             name: "Émeraude",
             bg: "#0F2922",
             water: "#1A4539",
             primary: "#ECFDF5",
-            secondary: "#74B5A3",
-            text: "#D1FAE5"
+            secondary: "#6FB3A0",
+            text: "#D1FAE5",
+            relief: { shadow: "#071713", highlight: "#8ED1BD", plainLevel: 0.20, contrast: 1.22, gamma: 1.12, alphaMode: 0 },
+            byMode: {
+                roads: { bg: "#0D261F", water: "#1A4C3E", primary: "#ECFDF5", secondary: "#5D9E8C", text: "#D1FAE5" },
+                mix: { bg: "#0E2720", water: "#1C5445", primary: "#ECFDF5", secondary: "#84C4B2", text: "#D1FAE5", relief: { shadow: "#061410", highlight: "#2B5E4E", plainLevel: 0.22, contrast: 1.20, gamma: 1.10, alphaMode: 0 } }
+            }
         },
         terracotta: {
             name: "Terracotta",
             bg: "#F7EFEA",
-            water: "#E3CFC3",
+            water: "#E0CBC1",
             primary: "#8A2B0E",
-            secondary: "#B57862",
-            text: "#6E220B"
+            secondary: "#B87C66",
+            text: "#6E220B",
+            relief: { shadow: "#7A240B", highlight: "#FAF3EE", plainLevel: 0.85, contrast: 1.20, gamma: 0.86, alphaMode: 0 },
+            byMode: {
+                roads: { bg: "#F7EFEA", water: "#DEC6BB", primary: "#8A2B0E", secondary: "#C48E79", text: "#6E220B" },
+                mix: { bg: "#F7EFEA", water: "#D9C0B5", primary: "#7D240A", secondary: "#A86E58", text: "#6E220B", relief: { shadow: "#A46955", highlight: "#FAF3EE", plainLevel: 0.86, contrast: 1.16, gamma: 0.86, alphaMode: 0 } }
+            }
         },
         nordic: {
             name: "Nordique",
             bg: "#ECEFF4",
-            water: "#D4DCE8",
+            water: "#CCD8E7",
             primary: "#242933",
-            secondary: "#6382A6",
-            text: "#242933"
+            secondary: "#6B82A1",
+            text: "#242933",
+            relief: { shadow: "#242933", highlight: "#F2F5F9", plainLevel: 0.86, contrast: 1.18, gamma: 0.86, alphaMode: 0 },
+            byMode: {
+                roads: { bg: "#ECEFF4", water: "#C2D2E5", primary: "#1E242E", secondary: "#7D91AD", text: "#242933" },
+                mix: { bg: "#ECEFF4", water: "#BCCCE0", primary: "#242933", secondary: "#5C718D", text: "#242933", relief: { shadow: "#6F7D91", highlight: "#F4F7FA", plainLevel: 0.86, contrast: 1.15, gamma: 0.86, alphaMode: 0 } }
+            }
         },
         alpha: {
             name: "Alpha",
             bg: "transparent",
-            water: "rgba(120, 140, 160, 0.25)",
-            primary: "#0F172A",
-            secondary: "#475569",
-            text: "#0F172A"
+            water: "rgba(18, 18, 18, 0.22)",
+            primary: "#111111",
+            secondary: "#595959",
+            text: "#111111",
+            relief: { shadow: "#0A0A0A", highlight: "#FFFFFF", plainLevel: 0.50, contrast: 1.25, gamma: 1.00, alphaMode: 2 }
         }
     };
 
+    function getAlphaNeutralPalette(tone) {
+        if (tone === 'dark') {
+            return {
+                bg: "transparent",
+                water: "rgba(255, 255, 255, 0.22)",
+                primary: "#FFFFFF",
+                secondary: "#A8A8A8",
+                text: "#FFFFFF",
+                relief: { shadow: "#000000", highlight: "#F5F5F5", plainLevel: 0.50, contrast: 1.28, gamma: 0.96, alphaMode: 1 }
+            };
+        }
+        return {
+            bg: "transparent",
+            water: "rgba(18, 18, 18, 0.22)",
+            primary: "#111111",
+            secondary: "#595959",
+            text: "#111111",
+            relief: { shadow: "#0A0A0A", highlight: "#FFFFFF", plainLevel: 0.50, contrast: 1.25, gamma: 1.00, alphaMode: 2 }
+        };
+    }
+
+    function resolvePaletteForMode(palKey, compiledData, alphaTone) {
+        if (palKey === 'alpha') {
+            return getAlphaNeutralPalette(alphaTone);
+        }
+        const pal = presetPalettes[palKey];
+        if (!pal) return null;
+
+        const rawMode = (compiledData && compiledData.mode) || appState.activeMode || 'vector';
+        let modeBucket = rawMode;
+        if (rawMode === 'mix') {
+            modeBucket = (compiledData && compiledData.hasRelief)
+                ? 'mix'
+                : (compiledData && compiledData.hasRoads ? 'roads' : 'vector');
+        }
+
+        const ov = (pal.byMode && pal.byMode[modeBucket]) ? pal.byMode[modeBucket] : {};
+        return {
+            bg: ov.bg || pal.bg,
+            water: ov.water || pal.water,
+            primary: ov.primary || pal.primary,
+            secondary: ov.secondary || pal.secondary,
+            text: ov.text || pal.text,
+            relief: ov.relief || pal.relief
+        };
+    }
+
+    function applyResolvedPreset(palKey, triggerRender = true) {
+        const resolved = resolvePaletteForMode(palKey, appState.compiledData, appState.alphaTone);
+        if (!resolved) return;
+
+        appState.activePaletteKey = palKey;
+        const isTrans = resolved.bg === 'transparent';
+        appState.customColors.bg = resolved.bg;
+        appState.customColors.mapBg = resolved.bg;
+        appState.customColors.isTransparent = isTrans;
+        appState.customColors.isMapTransparent = isTrans;
+        appState.customColors.majorColor = resolved.primary;
+        appState.customColors.roadsMajorColor = resolved.primary;
+        appState.customColors.minorColor = resolved.secondary;
+        appState.customColors.roadsMinorColor = resolved.secondary;
+        appState.customColors.water = resolved.water;
+        appState.customColors.waterColor = resolved.water;
+        appState.customColors.waterFillColor = resolved.water;
+        appState.customColors.textColor = resolved.text;
+        appState.customColors.citiesColor = resolved.text;
+        appState.customColors.peaksColor = resolved.primary;
+
+        if (resolved.relief) {
+            appState.relief.shadowColor = resolved.relief.shadow;
+            appState.relief.highlightColor = resolved.relief.highlight;
+            appState.relief.plainLevel = resolved.relief.plainLevel;
+            appState.relief.contrast = resolved.relief.contrast;
+            appState.relief.gamma = resolved.relief.gamma;
+            appState.relief.alphaMode = resolved.relief.alphaMode;
+        }
+
+        document.querySelectorAll('.palette-chip').forEach(c => {
+            c.classList.toggle('active', c.dataset.palette === palKey);
+        });
+
+        if (triggerRender) {
+            syncStudioInputsFromState();
+            renderStudioPreview();
+        }
+    }
+
+    appState.applyResolvedPreset = applyResolvedPreset;
+
     document.querySelectorAll('.palette-chip').forEach(chip => {
         chip.addEventListener('click', () => {
-            document.querySelectorAll('.palette-chip').forEach(c => c.classList.remove('active'));
-            chip.classList.add('active');
-            const pal = presetPalettes[chip.dataset.palette];
-            if (pal) {
-                const isTrans = pal.bg === 'transparent';
-                appState.customColors.bg = pal.bg;
-                appState.customColors.mapBg = pal.bg;
-                appState.customColors.isTransparent = isTrans;
-                appState.customColors.isMapTransparent = isTrans;
-                appState.customColors.majorColor = pal.primary;
-                appState.customColors.roadsMajorColor = pal.primary;
-                appState.customColors.minorColor = pal.secondary;
-                appState.customColors.roadsMinorColor = pal.secondary;
-                appState.customColors.water = pal.water;
-                appState.customColors.waterColor = pal.water;
-                appState.customColors.waterFillColor = pal.water;
-                appState.customColors.textColor = pal.text;
-                appState.customColors.citiesColor = pal.text;
-                appState.customColors.peaksColor = pal.primary;
-                syncStudioInputsFromState();
-                renderStudioPreview();
+            appState.paletteCustomModified = false;
+            applyResolvedPreset(chip.dataset.palette, true);
+        });
+    });
+
+    // Mode Alpha : choix du fond d'aperçu Clair (encre sombre) ou Sombre (encre blanche), sans bleu
+    document.querySelectorAll('#alpha-tone-bar [data-alpha-tone]').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const tone = btn.dataset.alphaTone === 'dark' ? 'dark' : 'light';
+            appState.alphaTone = tone;
+            const alphaPal = getAlphaNeutralPalette(tone);
+            const wasFullTrans = appState.customColors.isTransparent;
+            const wasMapTrans = appState.customColors.isMapTransparent;
+
+            appState.customColors.majorColor = alphaPal.primary;
+            appState.customColors.roadsMajorColor = alphaPal.primary;
+            appState.customColors.minorColor = alphaPal.secondary;
+            appState.customColors.roadsMinorColor = alphaPal.secondary;
+            appState.customColors.water = alphaPal.water;
+            appState.customColors.waterColor = alphaPal.water;
+            appState.customColors.waterFillColor = alphaPal.water;
+            appState.customColors.textColor = alphaPal.text;
+            appState.customColors.citiesColor = alphaPal.text;
+            appState.customColors.peaksColor = alphaPal.primary;
+            appState.relief.shadowColor = alphaPal.relief.shadow;
+            appState.relief.highlightColor = alphaPal.relief.highlight;
+            appState.relief.plainLevel = alphaPal.relief.plainLevel;
+            appState.relief.contrast = alphaPal.relief.contrast;
+            appState.relief.gamma = alphaPal.relief.gamma;
+            appState.relief.alphaMode = alphaPal.relief.alphaMode;
+            if (!wasFullTrans && !wasMapTrans) {
+                appState.customColors.bg = 'transparent';
+                appState.customColors.mapBg = 'transparent';
+                appState.customColors.isTransparent = true;
+                appState.customColors.isMapTransparent = true;
             }
+
+            syncStudioInputsFromState();
+            updateAlphaStageAppearance();
+            renderStudioPreview();
         });
     });
 
     // Application d'une couleur au modèle d'état avec support des fonds liés
     function applyStudioColor(key, val) {
+        appState.paletteCustomModified = true;
         appState.customColors[key] = val;
         if (key === 'bg') {
             appState.customColors.isTransparent = false;
@@ -6510,6 +8023,10 @@ function setupStudioEventListeners() {
             const hRmin = document.getElementById('hex-roads-minor');
             if (cRmin && cRmin.value !== val) cRmin.value = val;
             if (hRmin && hRmin.value !== val.toUpperCase()) hRmin.value = val.toUpperCase();
+        } else if (key === 'reliefShadowColor') {
+            appState.relief.shadowColor = val;
+        } else if (key === 'reliefHighlightColor') {
+            appState.relief.highlightColor = val;
         }
         renderStudioPreview();
     }
@@ -6565,6 +8082,26 @@ function setupStudioEventListeners() {
     bindColorInput('color-cities', 'hex-cities', 'citiesColor');
     bindColorInput('color-peaks', 'hex-peaks', 'peaksColor');
     bindColorInput('color-text', 'hex-text', 'textColor');
+    bindColorInput('color-relief-shadow', 'hex-relief-shadow', 'reliefShadowColor');
+    bindColorInput('color-relief-highlight', 'hex-relief-highlight', 'reliefHighlightColor');
+
+    // Mise à jour temps réel à 60fps pendant le glissement des color pickers Relief
+    const cRelSh = document.getElementById('color-relief-shadow');
+    const cRelHi = document.getElementById('color-relief-highlight');
+    if (cRelSh) {
+        cRelSh.addEventListener('input', (e) => {
+            appState.paletteCustomModified = true;
+            appState.relief.shadowColor = e.target.value;
+            scheduleStudioPreviewRender();
+        });
+    }
+    if (cRelHi) {
+        cRelHi.addEventListener('input', (e) => {
+            appState.paletteCustomModified = true;
+            appState.relief.highlightColor = e.target.value;
+            scheduleStudioPreviewRender();
+        });
+    }
 
     // Bouton de liaison des fonds
     const btnToggleLink = document.getElementById('btn-toggle-link-bgs');
@@ -6584,12 +8121,19 @@ function setupStudioEventListeners() {
     const checkBgTrans = document.getElementById('check-bg-transparent');
     if (checkBgTrans) {
         checkBgTrans.addEventListener('change', (e) => {
+            appState.paletteCustomModified = true;
             appState.customColors.isTransparent = e.target.checked;
             if (appState.customColors.linkBgs) {
                 appState.customColors.isMapTransparent = e.target.checked;
                 const checkMap = document.getElementById('check-map-bg-transparent');
                 if (checkMap) checkMap.checked = e.target.checked;
+                const hasReliefData = appState.compiledData && (appState.compiledData.mode === 'relief' || (appState.compiledData.mode === 'mix' && appState.compiledData.hasRelief));
+                if (hasReliefData) {
+                    appState.relief.alphaMode = e.target.checked ? (appState.alphaTone === 'dark' ? 1 : 2) : 0;
+                    syncReliefInputsFromState();
+                }
             }
+            updateAlphaStageAppearance();
             renderStudioPreview();
         });
     }
@@ -6598,12 +8142,19 @@ function setupStudioEventListeners() {
     const checkMapTrans = document.getElementById('check-map-bg-transparent');
     if (checkMapTrans) {
         checkMapTrans.addEventListener('change', (e) => {
+            appState.paletteCustomModified = true;
             appState.customColors.isMapTransparent = e.target.checked;
             if (appState.customColors.linkBgs) {
                 appState.customColors.isTransparent = e.target.checked;
                 const checkBg = document.getElementById('check-bg-transparent');
                 if (checkBg) checkBg.checked = e.target.checked;
             }
+            const hasReliefData = appState.compiledData && (appState.compiledData.mode === 'relief' || (appState.compiledData.mode === 'mix' && appState.compiledData.hasRelief));
+            if (hasReliefData) {
+                appState.relief.alphaMode = e.target.checked ? (appState.alphaTone === 'dark' ? 1 : 2) : 0;
+                syncReliefInputsFromState();
+            }
+            updateAlphaStageAppearance();
             renderStudioPreview();
         });
     }
@@ -6732,7 +8283,7 @@ function setupStudioEventListeners() {
     mapToggle('studio-toggle-minor', 'showContours');
     mapToggle('studio-toggle-contour-labels', 'showContourLabels');
     mapToggle('studio-toggle-peaks', 'showPeaks');
-    mapToggle('studio-toggle-hillshade', 'showHillshade');
+    mapToggle('studio-toggle-mix-relief', 'showReliefLayer');
 
     // Calques studio Routes & Fleuves
     mapToggle('studio-toggle-waterways', 'showWaterways');
@@ -6742,8 +8293,122 @@ function setupStudioEventListeners() {
     mapToggle('studio-toggle-roads-minor', 'showRoadsMinor');
 
     // Calques communs
-    mapToggle('studio-toggle-cities', 'showLabels');
+    const tCities = document.getElementById('studio-toggle-cities');
+    if (tCities) {
+        tCities.addEventListener('change', (e) => {
+            appState.showLabels = e.target.checked;
+            const rCitiesLevel = document.getElementById('row-cities-level');
+            if (rCitiesLevel) rCitiesLevel.style.display = e.target.checked ? 'block' : 'none';
+            renderStudioPreview();
+        });
+    }
+    const selCitiesLevel = document.getElementById('studio-select-cities-level');
+    if (selCitiesLevel) {
+        selCitiesLevel.addEventListener('change', (e) => {
+            appState.citiesLevel = e.target.value || 'villages';
+            renderStudioPreview();
+        });
+    }
     mapToggle('studio-toggle-scale', 'showScaleNorth');
+
+    // Calques & Paramètres Temps Réel Relief Ombré GPU
+    const bindReliefSlider = (inId, lblId, key, fmt) => {
+        const el = document.getElementById(inId);
+        const lb = document.getElementById(lblId);
+        if (!el) return;
+        el.addEventListener('input', (e) => {
+            const val = parseFloat(e.target.value);
+            appState.relief[key] = val;
+            if (lb) lb.innerText = fmt(val);
+            if (key === 'azimuth') updateReliefCompassUI(val);
+            scheduleStudioPreviewRender();
+        });
+    };
+
+    bindReliefSlider('input-relief-plain', 'label-relief-plain', 'plainLevel', v => `${Math.round(v * 100)}%`);
+    bindReliefSlider('input-relief-contrast', 'label-relief-contrast', 'contrast', v => v.toFixed(2));
+    bindReliefSlider('input-relief-gamma', 'label-relief-gamma', 'gamma', v => v.toFixed(2));
+    bindReliefSlider('input-studio-relief-z', 'label-studio-relief-z', 'zFactor', v => `${v.toFixed(1)}×`);
+    bindReliefSlider('input-studio-relief-azimuth', 'label-studio-relief-azimuth', 'azimuth', formatAzimuthLabel);
+    bindReliefSlider('input-studio-relief-elevation', 'label-studio-relief-elevation', 'elevation', v => `${Math.round(v)}°`);
+    bindReliefSlider('input-studio-relief-softness', 'label-studio-relief-softness', 'shadowSoftness', v => `${Math.round(v * 100)}%`);
+    bindReliefSlider('input-studio-relief-ao', 'label-studio-relief-ao', 'aoStrength', v => `${Math.round(v * 100)}%`);
+    bindReliefSlider('input-studio-relief-smooth', 'label-studio-relief-smooth', 'smooth', v => `${Math.round(v * 100)}%`);
+    bindReliefSlider('input-studio-relief-hypso', 'label-studio-relief-hypso', 'hypsoTint', v => `${Math.round(v * 100)}%`);
+
+    const selReliefColorMode = document.getElementById('select-relief-color-mode');
+    if (selReliefColorMode) {
+        selReliefColorMode.addEventListener('change', (e) => {
+            appState.paletteCustomModified = true;
+            appState.relief.alphaMode = parseInt(e.target.value, 10) || 0;
+            updateAlphaStageAppearance();
+            renderStudioPreview();
+        });
+    }
+
+    const selReliefBlendMode = document.getElementById('select-relief-blend-mode');
+    if (selReliefBlendMode) {
+        selReliefBlendMode.addEventListener('change', (e) => {
+            appState.relief.blendMode = e.target.value || 'source-over';
+            renderStudioPreview();
+        });
+    }
+
+    const tReliefShadows = document.getElementById('studio-toggle-relief-shadows');
+    if (tReliefShadows) {
+        tReliefShadows.addEventListener('change', (e) => {
+            appState.relief.enableShadows = e.target.checked;
+            const rowSoft = document.getElementById('row-relief-softness');
+            if (rowSoft) rowSoft.style.opacity = e.target.checked ? '1' : '0.45';
+            renderStudioPreview();
+        });
+    }
+
+    const tReliefContours = document.getElementById('studio-toggle-relief-contours');
+    if (tReliefContours) {
+        tReliefContours.addEventListener('change', (e) => {
+            appState.reliefShowContours = e.target.checked;
+            const topoColors = document.getElementById('studio-colors-topo');
+            const data = appState.compiledData;
+            if (topoColors && data) {
+                topoColors.style.display = (data.hasContours || appState.reliefShowContours) ? 'block' : 'none';
+            }
+            renderStudioPreview();
+        });
+    }
+
+    // Boussole solaire interactive (clic & glisser pour orienter l'azimut 0-360°)
+    const compassEl = document.getElementById('studio-relief-compass');
+    if (compassEl) {
+        let draggingCompass = false;
+        const updateAzimuthFromPointer = (ev) => {
+            const rect = compassEl.getBoundingClientRect();
+            const cx = rect.left + rect.width * 0.5;
+            const cy = rect.top + rect.height * 0.5;
+            const dx = ev.clientX - cx;
+            const dy = ev.clientY - cy;
+            const deg = Math.round(((Math.atan2(dx, -dy) * 180 / Math.PI) + 360) % 360);
+            appState.relief.azimuth = deg;
+            const azSlider = document.getElementById('input-studio-relief-azimuth');
+            const azLabel = document.getElementById('label-studio-relief-azimuth');
+            if (azSlider) azSlider.value = deg;
+            if (azLabel) azLabel.innerText = formatAzimuthLabel(deg);
+            updateReliefCompassUI(deg);
+            scheduleStudioPreviewRender();
+        };
+
+        compassEl.addEventListener('pointerdown', (e) => {
+            draggingCompass = true;
+            compassEl.setPointerCapture(e.pointerId);
+            updateAzimuthFromPointer(e);
+        });
+        compassEl.addEventListener('pointermove', (e) => {
+            if (draggingCompass) updateAzimuthFromPointer(e);
+        });
+        const stopCompassDrag = () => { draggingCompass = false; };
+        compassEl.addEventListener('pointerup', stopCompassDrag);
+        compassEl.addEventListener('pointercancel', stopCompassDrag);
+    }
 
     // Sélecteur de fréquence des courbes maîtresses dans le Studio
     const studioFreqSelect = document.getElementById('studio-select-major-frequency');
@@ -6871,16 +8536,7 @@ function gpxLatToNormY(lat) {
 }
 
 function projectGpxPoint(lat, lon, bbox) {
-    const westX = gpxLngToNormX(bbox.west);
-    const eastX = gpxLngToNormX(bbox.east);
-    const northY = gpxLatToNormY(bbox.north);
-    const southY = gpxLatToNormY(bbox.south);
-    const dX = eastX - westX || 1e-9;
-    const dY = southY - northY || 1e-9;
-    return {
-        x: (gpxLngToNormX(lon) - westX) / dX,
-        y: (gpxLatToNormY(lat) - northY) / dY
-    };
+    return projectLatLngToPosterNorm(lat, lon, bbox);
 }
 
 function parseGpxContent(xmlText, fileName = 'Parcours Strava') {

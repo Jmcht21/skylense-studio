@@ -73,6 +73,22 @@
                 <div class="corner-bracket corner-bl"></div>
                 <div class="corner-bracket corner-br"></div>
 
+                <!-- Poignées interactives de redimensionnement & rotation -->
+                <button type="button" class="crop-handle crop-handle-nw" data-handle="nw" title="Redimensionner le cadre"></button>
+                <button type="button" class="crop-handle crop-handle-ne" data-handle="ne" title="Redimensionner le cadre"></button>
+                <button type="button" class="crop-handle crop-handle-sw" data-handle="sw" title="Redimensionner le cadre"></button>
+                <button type="button" class="crop-handle crop-handle-se" data-handle="se" title="Redimensionner le cadre"></button>
+                <button type="button" class="crop-handle crop-handle-edge crop-handle-n" data-handle="n" title="Ajuster la hauteur"></button>
+                <button type="button" class="crop-handle crop-handle-edge crop-handle-s" data-handle="s" title="Ajuster la hauteur"></button>
+                <button type="button" class="crop-handle crop-handle-edge crop-handle-w" data-handle="w" title="Ajuster la largeur"></button>
+                <button type="button" class="crop-handle crop-handle-edge crop-handle-e" data-handle="e" title="Ajuster la largeur"></button>
+
+                <div class="crop-rotate-wrap">
+                    <div class="crop-rotate-stem"></div>
+                    <button type="button" class="crop-rotate-handle" id="crop-rotate-handle" title="Pivoter le cadre de prise"></button>
+                    <button type="button" class="crop-angle-reset" id="crop-angle-pill" style="display:none;" title="Réinitialiser l'orientation (0°)">0° ↺</button>
+                </div>
+
                 <div class="crosshair-h"></div>
                 <div class="crosshair-v"></div>
 
@@ -124,19 +140,30 @@
                     </div>
                 </div>
 
-                <!-- Onglets de Mode Principal -->
-                <div class="mode-nav-tabs">
-                    <button class="mode-tab-btn active" id="tab-btn-vector" data-mode="vector">
-                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-                        <span>1. Courbes Topo</span>
-                    </button>
-                    <button class="mode-tab-btn" id="tab-btn-raster" data-mode="raster">
-                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="3" y="3" width="18" height="18" rx="2"/></svg>
-                        <span>2. Dalles IGN</span>
-                    </button>
-                    <button class="mode-tab-btn" id="tab-btn-roads" data-mode="roads">
-                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M4 19L9 5M20 19L15 5M12 7V9M12 13V15M12 19V21"/></svg>
-                        <span>3. Routes & Fleuves</span>
+                <!-- Onglets de Mode Principal (4 modes simples + 1 Mode Mix multi-calques) -->
+                <div class="mode-selector-stack">
+                    <div class="mode-nav-tabs">
+                        <button class="mode-tab-btn active" id="tab-btn-vector" data-mode="vector" title="Courbes de niveau vectorielles">
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+                            <span>Topo</span>
+                        </button>
+                        <button class="mode-tab-btn" id="tab-btn-roads" data-mode="roads" title="Plan urbain, routes & fleuves">
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M4 19L9 5M20 19L15 5M12 7V9M12 13V15M12 19V21"/></svg>
+                            <span>Routes</span>
+                        </button>
+                        <button class="mode-tab-btn" id="tab-btn-relief" data-mode="relief" title="Relief ombré 3D WebGL2">
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M3 19L9 7l5 8 3-4 4 8H3z"/></svg>
+                            <span>Relief 3D</span>
+                        </button>
+                        <button class="mode-tab-btn" id="tab-btn-raster" data-mode="raster" title="Dalles IGN / OpenTopoMap">
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="3" y="3" width="18" height="18" rx="2"/></svg>
+                            <span>Rando IGN</span>
+                        </button>
+                    </div>
+                    <button class="mode-tab-btn mode-tab-mix" id="tab-btn-mix" data-mode="mix" title="Combiner librement Relief, Topo, Routes et Fleuves/Lacs/Mer">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+                        <span>Mode Mix — Combiner les calques</span>
+                        <span class="mix-pill-tag">Multi</span>
                     </button>
                 </div>
             </div>
@@ -208,163 +235,261 @@
                 <!-- 2. PARAMÈTRES VECTORIELS (ISOCONTOURS RÉELS) -->
                 <div id="section-vector-settings" class="config-section">
                     <div class="section-title">
-                        <span>Moteur d'Isocontours</span>
-                        <span class="form-label-tag">MNT 3D Réel</span>
+                        <span>Courbes Topographiques</span>
+                        <span class="form-label-tag">Vectoriel</span>
                     </div>
 
                     <!-- Pas des courbes -->
                     <div class="form-group">
                         <label class="form-label" for="select-contour-interval">
-                            <span>Équidistance des courbes (Pas)</span>
+                            <span>Équidistance (Pas)</span>
                             <span id="contour-interval-label" style="color:var(--text-accent); font-weight:700;">50 mètres</span>
                         </label>
                         <select id="select-contour-interval" class="select-control">
-                            <option value="10">10 mètres (Extrêmement dense)</option>
-                            <option value="20">20 mètres (Très dense - Alpin)</option>
-                            <option value="25">25 mètres (Standard IGN)</option>
-                            <option value="50" selected>50 mètres (Équilibré & Graphique)</option>
-                            <option value="100">100 mètres (Épuré - Affiche Minimaliste)</option>
-                            <option value="150">150 mètres (Grand angle / Aérien)</option>
-                            <option value="200">200 mètres (Grand massif)</option>
-                            <option value="250">250 mètres (Très épuré)</option>
-                            <option value="500">500 mètres (Haute montagne / Continental)</option>
+                            <option value="10">10 m (Très dense)</option>
+                            <option value="20">20 m (Alpin)</option>
+                            <option value="25">25 m (Standard IGN)</option>
+                            <option value="50" selected>50 m (Équilibré)</option>
+                            <option value="100">100 m (Minimaliste)</option>
+                            <option value="150">150 m (Grand angle)</option>
+                            <option value="200">200 m (Grand massif)</option>
+                            <option value="250">250 m (Épuré)</option>
+                            <option value="500">500 m (Continental)</option>
                         </select>
                     </div>
 
-                    <!-- Curseur de Lissage Progressif (0 à 8) -->
-                    <div class="form-group">
-                        <div class="form-label">
-                            <span>Lissage & Arrondi des courbes</span>
-                            <span id="smoothing-level-label" class="form-label-tag">Niveau 3 — Fluide & Naturel</span>
-                        </div>
-                        <div class="slider-container">
-                            <input type="range" id="input-smoothing" min="0" max="8" value="3" step="1" class="slider-control">
-                            <div class="slider-marks">
-                                <span>0 (Brut)</span>
-                                <span>2</span>
-                                <span>4 (Lisse)</span>
-                                <span>6 (Liquide)</span>
-                                <span>8 (Ultra)</span>
+                    <details class="compact-accordion">
+                        <summary>Réglages fins (Lissage, Filtrage, Fréquence)</summary>
+                        <div class="accordion-body">
+                            <div class="form-group">
+                                <div class="form-label">
+                                    <span>Lissage des courbes</span>
+                                    <span id="smoothing-level-label" class="form-label-tag">Niveau 3 — Fluide</span>
+                                </div>
+                                <input type="range" id="input-smoothing" min="0" max="8" value="3" step="1" class="slider-control">
+                            </div>
+
+                            <div class="form-group">
+                                <div class="form-label">
+                                    <span>Filtrage micro-points</span>
+                                    <span id="noise-threshold-label" class="form-label-tag">Modéré (8 px)</span>
+                                </div>
+                                <input type="range" id="input-noise-threshold" min="0" max="40" value="8" step="1" class="slider-control">
+                            </div>
+
+                            <div class="form-group">
+                                <label class="form-label" for="select-major-frequency">
+                                    <span>Courbes maîtresses</span>
+                                    <span id="major-frequency-label" style="color:var(--text-accent); font-weight:700;">×4</span>
+                                </label>
+                                <select id="select-major-frequency" class="select-control">
+                                    <option value="2">Une sur 2 (×2)</option>
+                                    <option value="3">Une sur 3 (×3)</option>
+                                    <option value="4" selected>Une sur 4 (×4)</option>
+                                    <option value="5">Une sur 5 (×5)</option>
+                                    <option value="10">Une sur 10 (×10)</option>
+                                    <option value="1">Toutes (×1)</option>
+                                    <option value="0">Toutes fines</option>
+                                </select>
                             </div>
                         </div>
-                    </div>
-
-                    <!-- Curseur Filtre de Bruit & Micro-points -->
-                    <div class="form-group">
-                        <div class="form-label">
-                            <span>Filtrage des micro-points résiduels</span>
-                            <span id="noise-threshold-label" class="form-label-tag">Modéré (8 px)</span>
-                        </div>
-                        <div class="slider-container">
-                            <input type="range" id="input-noise-threshold" min="0" max="40" value="8" step="1" class="slider-control">
-                            <div class="slider-marks">
-                                <span>0 (Tout)</span>
-                                <span>10</span>
-                                <span>20 (Net)</span>
-                                <span>30</span>
-                                <span>40 (Max)</span>
-                            </div>
-                        </div>
-                        <div class="form-hint-subtle">Augmentez pour supprimer tous les points et petits îlots isolés restants.</div>
-                    </div>
-
-                    <!-- Fréquence des courbes maîtresses -->
-                    <div class="form-group">
-                        <label class="form-label" for="select-major-frequency">
-                            <span>Fréquence des maîtresses (Gras)</span>
-                            <span id="major-frequency-label" style="color:var(--text-accent); font-weight:700;">×4 (1 sur 4)</span>
-                        </label>
-                        <select id="select-major-frequency" class="select-control">
-                            <option value="2">Une courbe sur 2 (×2 dense)</option>
-                            <option value="3">Une courbe sur 3 (×3)</option>
-                            <option value="4" selected>Une courbe sur 4 (×4 équilibré)</option>
-                            <option value="5">Une courbe sur 5 (×5 standard)</option>
-                            <option value="10">Une courbe sur 10 (×10 aéré)</option>
-                            <option value="1">Toutes les courbes (×1 gras)</option>
-                            <option value="0">Aucune maîtresse (Toutes fines)</option>
-                        </select>
-                    </div>
+                    </details>
                 </div>
 
                 <!-- CONTENU DALLES RASTER (IGN / OPENTOPO) -->
                 <div id="section-raster-settings" class="config-section" style="display:none;">
                     <div class="section-title">
-                        <span>Flux Cartographique Raster</span>
-                        <span class="form-label-tag">CORS OK</span>
+                        <span>Cartes Rando & IGN</span>
+                        <span class="form-label-tag">Raster</span>
                     </div>
 
                     <div class="form-group">
                         <label class="form-label" for="tile-layer-select">Source des tuiles</label>
                         <select id="tile-layer-select" class="select-control">
-                            <option value="openTopo">OpenTopoMap (Randonnée, Courbes & Relief)</option>
-                            <option value="ignTop25">IGN — Cartes Rando Topo (TOP 25 / SCAN 25)</option>
-                            <option value="ignPlan">IGN — Plan IGN V2 (Sentiers balisés)</option>
-                            <option value="ignOrtho">IGN — Photographies Aériennes (Ortho)</option>
-                            <option value="ignSlopes">IGN — Pentes & Relief Montagne</option>
-                            <option value="osm">OpenStreetMap Standard (Mondial)</option>
+                            <option value="openTopo">OpenTopoMap (Rando & Relief)</option>
+                            <option value="ignTop25">IGN — TOP 25 / SCAN 25</option>
+                            <option value="ignPlan">IGN — Plan V2 (Sentiers)</option>
+                            <option value="ignOrtho">IGN — Vue Aérienne (Ortho)</option>
+                            <option value="ignSlopes">IGN — Pentes & Relief</option>
+                            <option value="osm">OpenStreetMap Standard</option>
                         </select>
                     </div>
 
-                    <div class="form-group" style="margin-top: 10px;">
-                        <label class="toggle-item">
-                            <span>Faire ressortir les sentiers de randonnée</span>
-                            <input type="checkbox" id="check-highlight-trails" checked>
-                            <div class="toggle-switch"></div>
-                        </label>
-                        <div class="form-hint-subtle">Améliore le contraste et superpose les tracés balisés GR et sentiers de montagne.</div>
-                    </div>
+                    <label class="toggle-item">
+                        <span>Rehausser les sentiers (GR / PR)</span>
+                        <input type="checkbox" id="check-highlight-trails" checked>
+                        <div class="toggle-switch"></div>
+                    </label>
                 </div>
 
                 <!-- CONTENU MODE ROUTES & FLEUVES (VILLES & URBANISME) -->
                 <div id="section-roads-settings" class="config-section" style="display:none;">
                     <div class="section-title">
-                        <span>Plan Urbain & Réseaux</span>
+                        <span>Routes & Hydrographie</span>
                         <span class="form-label-tag">OSM Vectoriel</span>
                     </div>
 
-                    <!-- Densité du réseau viaire -->
                     <div class="form-group">
                         <label class="form-label" for="select-roads-density">
-                            <span>Densité du réseau de rues</span>
+                            <span>Densité du réseau</span>
                             <span id="roads-density-label" style="color:var(--text-accent); font-weight:700;">Standard</span>
                         </label>
                         <select id="select-roads-density" class="select-control">
-                            <option value="all">Intégrale (Toutes rues, ruelles & allées)</option>
-                            <option value="standard" selected>Standard (Grands axes, avenues & rues)</option>
-                            <option value="major">Épuré (Autoroutes, nationales & boulevards)</option>
-                            <option value="minimal">Minimaliste (Axes majeurs uniquement)</option>
+                            <option value="all">Intégrale (Toutes rues & allées)</option>
+                            <option value="standard" selected>Standard (Équilibre urbain)</option>
+                            <option value="major">Épuré (Grands axes)</option>
+                            <option value="minimal">Minimaliste (Axes majeurs)</option>
                         </select>
-                        <div class="form-hint-subtle">« Standard » offre un équilibre artistique parfait pour les affiches de villes.</div>
                     </div>
 
-                    <!-- Éléments inclus -->
-                    <div class="form-group" style="margin-top: 10px;">
-                        <label class="toggle-item">
-                            <span>Fleuves, rivières & canaux</span>
-                            <input type="checkbox" id="check-include-waterways" checked>
-                            <div class="toggle-switch"></div>
+                    <details class="compact-accordion">
+                        <summary>Filtrer les éléments (Eau, Axes, Rues)</summary>
+                        <div class="accordion-body">
+                            <label class="toggle-item">
+                                <span>Fleuves, rivières & canaux</span>
+                                <input type="checkbox" id="check-include-waterways" checked>
+                                <div class="toggle-switch"></div>
+                            </label>
+                            <label class="toggle-item">
+                                <span>Lacs, bassins & mers</span>
+                                <input type="checkbox" id="check-include-waterbodies" checked>
+                                <div class="toggle-switch"></div>
+                            </label>
+                            <label class="toggle-item">
+                                <span>Autoroutes & voies rapides</span>
+                                <input type="checkbox" id="check-include-motorways" checked>
+                                <div class="toggle-switch"></div>
+                            </label>
+                            <label class="toggle-item">
+                                <span>Avenues & boulevards</span>
+                                <input type="checkbox" id="check-include-primary-roads" checked>
+                                <div class="toggle-switch"></div>
+                            </label>
+                            <label class="toggle-item">
+                                <span>Rues secondaires & locales</span>
+                                <input type="checkbox" id="check-include-residential-roads" checked>
+                                <div class="toggle-switch"></div>
+                            </label>
+                        </div>
+                    </details>
+                </div>
+
+                <!-- CONTENU MODE RELIEF OMBRÉ (WEBGL2 SHADED RELIEF) -->
+                <div id="section-relief-settings" class="config-section" style="display:none;">
+                    <div class="section-title">
+                        <span>Relief Ombré 3D</span>
+                        <span class="form-label-tag">GPU WebGL2</span>
+                    </div>
+
+                    <div class="form-group">
+                        <label class="form-label" for="select-relief-dem-quality">
+                            <span>Précision du MNT</span>
+                            <span id="relief-dem-quality-label" style="color:var(--text-accent); font-weight:700;">1600 px</span>
                         </label>
-                        <label class="toggle-item">
-                            <span>Lacs, bassins & plans d'eau</span>
-                            <input type="checkbox" id="check-include-waterbodies" checked>
-                            <div class="toggle-switch"></div>
+                        <select id="select-relief-dem-quality" class="select-control">
+                            <option value="1024">Standard (1024 px — Rapide)</option>
+                            <option value="1600" selected>Haute Précision (1600 px — Recommandé)</option>
+                            <option value="2048">Ultra HD 50 Mpx (2048 px — Détail max)</option>
+                        </select>
+                    </div>
+
+                    <details class="compact-accordion">
+                        <summary>Orientation lumière & relief initial</summary>
+                        <div class="accordion-body">
+                            <div class="form-group">
+                                <div class="form-label">
+                                    <span>Exagération verticale</span>
+                                    <span id="map-relief-z-label" class="form-label-tag">2.2×</span>
+                                </div>
+                                <input type="range" id="input-map-relief-z" min="0.8" max="4.5" step="0.1" value="2.2" class="slider-control">
+                            </div>
+                            <div class="form-group">
+                                <div class="form-label">
+                                    <span>Azimut solaire</span>
+                                    <span id="map-relief-azimuth-label" class="form-label-tag">315° (N-O)</span>
+                                </div>
+                                <input type="range" id="input-map-relief-azimuth" min="0" max="360" step="1" value="315" class="slider-control">
+                            </div>
+                            <div class="form-group">
+                                <div class="form-label">
+                                    <span>Hauteur du soleil</span>
+                                    <span id="map-relief-elevation-label" class="form-label-tag">30°</span>
+                                </div>
+                                <input type="range" id="input-map-relief-elevation" min="8" max="80" step="1" value="30" class="slider-control">
+                            </div>
+                        </div>
+                    </details>
+                </div>
+
+                <!-- CONTENU MODE MIX (MULTI-CALQUES PERSONNALISÉS) -->
+                <div id="section-mix-settings" class="config-section" style="display:none;">
+                    <div class="section-title">
+                        <span>Calques à combiner</span>
+                        <span class="form-label-tag">Mix Libre</span>
+                    </div>
+
+                    <div class="mix-layers-grid">
+                        <label class="mix-layer-card">
+                            <input type="checkbox" id="check-mix-relief" checked>
+                            <span class="mix-layer-box">
+                                <strong>Relief 3D</strong>
+                                <small>Ombrage GPU</small>
+                            </span>
                         </label>
-                        <label class="toggle-item">
-                            <span>Autoroutes & voies rapides</span>
-                            <input type="checkbox" id="check-include-motorways" checked>
-                            <div class="toggle-switch"></div>
+                        <label class="mix-layer-card">
+                            <input type="checkbox" id="check-mix-contours" checked>
+                            <span class="mix-layer-box">
+                                <strong>Courbes Topo</strong>
+                                <small>Isocontours</small>
+                            </span>
                         </label>
-                        <label class="toggle-item">
-                            <span>Avenues & boulevards principaux</span>
-                            <input type="checkbox" id="check-include-primary-roads" checked>
-                            <div class="toggle-switch"></div>
+                        <label class="mix-layer-card">
+                            <input type="checkbox" id="check-mix-water" checked>
+                            <span class="mix-layer-box">
+                                <strong>Fleuves & Mer</strong>
+                                <small>Lacs & rivières</small>
+                            </span>
                         </label>
-                        <label class="toggle-item">
-                            <span>Rues secondaires & locales</span>
-                            <input type="checkbox" id="check-include-residential-roads" checked>
-                            <div class="toggle-switch"></div>
+                        <label class="mix-layer-card">
+                            <input type="checkbox" id="check-mix-roads">
+                            <span class="mix-layer-box">
+                                <strong>Routes & Rues</strong>
+                                <small>Réseau OSM</small>
+                            </span>
                         </label>
                     </div>
+
+                    <details class="compact-accordion">
+                        <summary>Paramètres avancés du Mix</summary>
+                        <div class="accordion-body">
+                            <div class="form-group">
+                                <label class="form-label" for="select-mix-contour-step">Pas des courbes</label>
+                                <select id="select-mix-contour-step" class="select-control select-control-sm">
+                                    <option value="25">25 m</option>
+                                    <option value="50" selected>50 m (Équilibré)</option>
+                                    <option value="100">100 m (Aéré)</option>
+                                    <option value="200">200 m</option>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label" for="select-mix-roads-density">Densité des routes</label>
+                                <select id="select-mix-roads-density" class="select-control select-control-sm">
+                                    <option value="all">Intégrale</option>
+                                    <option value="standard" selected>Standard</option>
+                                    <option value="major">Grands axes</option>
+                                    <option value="minimal">Minimaliste</option>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label" for="select-mix-dem-quality">Précision Relief MNT</label>
+                                <select id="select-mix-dem-quality" class="select-control select-control-sm">
+                                    <option value="1024">1024 px (Rapide)</option>
+                                    <option value="1600" selected>1600 px (Recommandé)</option>
+                                    <option value="2048">2048 px (Ultra HD)</option>
+                                </select>
+                            </div>
+                        </div>
+                    </details>
                 </div>
 
                 <!-- 3. Format de Prise & Cadre d'Affiche (avec Custom) -->
@@ -426,6 +551,18 @@
                             <button type="button" class="pill-btn" data-cw="16" data-ch="9">16:9</button>
                             <button type="button" class="pill-btn" data-cw="4" data-ch="5">4:5</button>
                         </div>
+
+                        <div class="custom-frame-tools">
+                            <button type="button" class="pill-btn pill-btn-action" id="btn-swap-custom-orientation" title="Inverser largeur et hauteur (Portrait ↔ Paysage)">⇄ Portrait / Paysage</button>
+                            <button type="button" class="pill-btn pill-btn-action" id="btn-reset-frame-size" title="Réinitialiser la taille et la rotation du cadre">↺ Réinit. cadre</button>
+                        </div>
+
+                        <div class="relief-slider-row" style="margin-top:2px;">
+                            <span>Rotation</span>
+                            <input type="range" id="input-frame-rotation" min="-180" max="180" step="1" value="0">
+                            <span id="label-frame-rotation">0°</span>
+                        </div>
+                        <div class="form-hint-subtle">Glissez les points sur le cadre de la carte pour ajuster la zone sans dépendre du zoom.</div>
                     </div>
                 </div>
 
@@ -441,28 +578,33 @@
                         <input type="text" id="input-title" class="input-text" value="MASSIF DU VERCORS" placeholder="Ex. MASSIF DU VERCORS">
                     </div>
 
-                    <div class="form-group">
-                        <label class="form-label" for="input-subtitle">Sous-titre / Coordonnées</label>
-                        <input type="text" id="input-subtitle" class="input-text" value="45.034° N, 5.512° E — ALPES FRANÇAISES" placeholder="Ex. 45.034° N, 5.512° E - France">
-                    </div>
+                    <details class="compact-accordion">
+                        <summary>Sous-titre & Police de caractères</summary>
+                        <div class="accordion-body">
+                            <div class="form-group">
+                                <label class="form-label" for="input-subtitle">Sous-titre / Coordonnées</label>
+                                <input type="text" id="input-subtitle" class="input-text" value="45.034° N, 5.512° E — ALPES FRANÇAISES" placeholder="Ex. 45.034° N, 5.512° E - France">
+                            </div>
 
-                    <div class="form-group">
-                        <label class="form-label" for="select-font">Police de Caractères</label>
-                        <select id="select-font" class="select-control">
-                            <option value="Montserrat" selected>Montserrat (Moderne & Majestueux)</option>
-                            <option value="Inter">Inter (Épuré & Précision Suisse)</option>
-                            <option value="Syne">Syne (Design Avant-Garde)</option>
-                            <option value="Plus Jakarta Sans">Plus Jakarta Sans (Tech Minimaliste)</option>
-                            <option value="Cormorant Garamond">Cormorant Garamond (Luxe & Carto Fine)</option>
-                            <option value="Playfair Display">Playfair Display (Serif Éditorial)</option>
-                            <option value="Bodoni Moda">Bodoni Moda (Haute Couture Italien)</option>
-                            <option value="Cinzel">Cinzel (Gravure Impériale)</option>
-                            <option value="Marcellus">Marcellus (Sérénité Classique)</option>
-                            <option value="Space Grotesk">Space Grotesk (Technique & Géométrique)</option>
-                            <option value="Oswald">Oswald (Architectural Uppercase)</option>
-                            <option value="DM Mono">DM Mono (Cartographie Pure / Code)</option>
-                        </select>
-                    </div>
+                            <div class="form-group">
+                                <label class="form-label" for="select-font">Police de Caractères</label>
+                                <select id="select-font" class="select-control">
+                                    <option value="Montserrat" selected>Montserrat (Moderne & Majestueux)</option>
+                                    <option value="Inter">Inter (Épuré & Précision Suisse)</option>
+                                    <option value="Syne">Syne (Design Avant-Garde)</option>
+                                    <option value="Plus Jakarta Sans">Plus Jakarta Sans (Tech Minimaliste)</option>
+                                    <option value="Cormorant Garamond">Cormorant Garamond (Luxe & Carto Fine)</option>
+                                    <option value="Playfair Display">Playfair Display (Serif Éditorial)</option>
+                                    <option value="Bodoni Moda">Bodoni Moda (Haute Couture Italien)</option>
+                                    <option value="Cinzel">Cinzel (Gravure Impériale)</option>
+                                    <option value="Marcellus">Marcellus (Sérénité Classique)</option>
+                                    <option value="Space Grotesk">Space Grotesk (Technique & Géométrique)</option>
+                                    <option value="Oswald">Oswald (Architectural Uppercase)</option>
+                                    <option value="DM Mono">DM Mono (Cartographie Pure / Code)</option>
+                                </select>
+                            </div>
+                        </div>
+                    </details>
                 </div>
             </div>
 
@@ -605,6 +747,15 @@
                                 <span class="chip-swatch chip-swatch-transparent"></span>
                                 <span>Alpha</span>
                             </button>
+                        </div>
+
+                        <!-- Prévision fond Alpha (Clair vs Sombre, couleurs neutres sans bleu) -->
+                        <div id="alpha-tone-bar" class="alpha-tone-bar" style="display:none;">
+                            <span class="alpha-tone-label">Aperçu sur fond :</span>
+                            <div class="alpha-tone-switch">
+                                <button type="button" class="alpha-tone-btn active" id="btn-alpha-light" data-alpha-tone="light" title="Prévisualiser avec encre foncée sur fond clair">☀ Clair</button>
+                                <button type="button" class="alpha-tone-btn" id="btn-alpha-dark" data-alpha-tone="dark" title="Prévisualiser avec encre blanche sur fond sombre">☾ Sombre</button>
+                            </div>
                         </div>
                     </div>
 
@@ -760,6 +911,65 @@
                             </div>
                         </div>
 
+                        <!-- Conteneur Couleurs Mode Relief Ombré -->
+                        <div id="studio-colors-relief" style="display:none;">
+                            <div class="color-picker-row">
+                                <div class="color-label-with-link">
+                                    <label for="color-relief-shadow">Couleur des ombres</label>
+                                    <span class="color-role-tag">Creux & ombres portées</span>
+                                </div>
+                                <div class="color-picker-input-group">
+                                    <input type="color" id="color-relief-shadow" value="#07080A">
+                                    <input type="text" id="hex-relief-shadow" value="#07080A" class="input-hex" maxlength="7">
+                                </div>
+                            </div>
+
+                            <div class="color-picker-row">
+                                <div class="color-label-with-link">
+                                    <label for="color-relief-highlight">Couleur des lumières</label>
+                                    <span class="color-role-tag">Crêtes & versants éclairés</span>
+                                </div>
+                                <div class="color-picker-input-group">
+                                    <input type="color" id="color-relief-highlight" value="#D4B66A">
+                                    <input type="text" id="hex-relief-highlight" value="#D4B66A" class="input-hex" maxlength="7">
+                                </div>
+                            </div>
+
+                            <div class="form-group" style="margin-top:4px;">
+                                <label class="form-label" for="select-relief-color-mode">Mode couleur / transparence</label>
+                                <select id="select-relief-color-mode" class="select-control select-control-sm">
+                                    <option value="0" selected>Duotone Palette (Fond opaque)</option>
+                                    <option value="1">Calque Alpha (Ombres + Lumières transparentes)</option>
+                                    <option value="2">Calque Ombres seules (Prêt pour Multiply)</option>
+                                </select>
+                            </div>
+
+                            <div class="form-group" id="row-relief-blend-mode">
+                                <label class="form-label" for="select-relief-blend-mode">Fusion sur le fond / calques</label>
+                                <select id="select-relief-blend-mode" class="select-control select-control-sm">
+                                    <option value="source-over" selected>Normal (Standard)</option>
+                                    <option value="multiply">Produit (Multiply)</option>
+                                    <option value="overlay">Incrustation (Overlay)</option>
+                                </select>
+                            </div>
+
+                            <div class="relief-slider-row">
+                                <span>Plaines</span>
+                                <input type="range" id="input-relief-plain" min="0.05" max="0.95" step="0.01" value="0.16">
+                                <span id="label-relief-plain">16%</span>
+                            </div>
+                            <div class="relief-slider-row">
+                                <span>Contraste</span>
+                                <input type="range" id="input-relief-contrast" min="0.6" max="2.4" step="0.02" value="1.25">
+                                <span id="label-relief-contrast">1.25</span>
+                            </div>
+                            <div class="relief-slider-row">
+                                <span>Gamma</span>
+                                <input type="range" id="input-relief-gamma" min="0.45" max="2.0" step="0.02" value="1.15">
+                                <span id="label-relief-gamma">1.15</span>
+                            </div>
+                        </div>
+
                         <!-- Villes & communes -->
                         <div class="color-picker-row">
                             <label for="color-cities">Noms des villes</label>
@@ -777,6 +987,83 @@
                                 <input type="text" id="hex-text" value="#ffffff" class="input-hex" maxlength="7">
                             </div>
                         </div>
+                    </div>
+
+                    <!-- 2.bis Paramètres Sculpturaux Relief Ombré (GPU WebGL2 Temps Réel) -->
+                    <div class="studio-group" id="studio-relief-controls" style="display:none;">
+                        <div class="studio-group-title">
+                            <span>Sculpture & Lumière 3D</span>
+                            <span class="studio-group-tag">Temps Réel GPU</span>
+                        </div>
+
+                        <div class="relief-compass-row">
+                            <div class="relief-compass" id="studio-relief-compass" title="Glisser ou cliquer pour orienter le soleil">
+                                <span class="compass-cardinal compass-n">N</span>
+                                <span class="compass-cardinal compass-e">E</span>
+                                <span class="compass-cardinal compass-s">S</span>
+                                <span class="compass-cardinal compass-o">O</span>
+                                <div class="compass-ray" id="studio-compass-ray"></div>
+                                <div class="compass-sun" id="studio-compass-sun"></div>
+                            </div>
+                            <div class="relief-compass-sliders">
+                                <div class="relief-slider-stack">
+                                    <div class="form-label-row">
+                                        <span>Azimut solaire</span>
+                                        <span id="label-studio-relief-azimuth" class="form-label-tag">315° N-O</span>
+                                    </div>
+                                    <input type="range" id="input-studio-relief-azimuth" min="0" max="360" step="1" value="315" class="slider-control">
+                                </div>
+                                <div class="relief-slider-stack">
+                                    <div class="form-label-row">
+                                        <span>Hauteur soleil</span>
+                                        <span id="label-studio-relief-elevation" class="form-label-tag">30°</span>
+                                    </div>
+                                    <input type="range" id="input-studio-relief-elevation" min="5" max="85" step="1" value="30" class="slider-control">
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="relief-slider-row">
+                            <span>Exagération Z</span>
+                            <input type="range" id="input-studio-relief-z" min="0.5" max="5.0" step="0.05" value="2.2">
+                            <span id="label-studio-relief-z">2.2×</span>
+                        </div>
+
+                        <label class="toggle-item">
+                            <span>Ombres portées (Ray-marching)</span>
+                            <input type="checkbox" id="studio-toggle-relief-shadows" checked>
+                            <div class="toggle-switch"></div>
+                        </label>
+
+                        <!-- Relief 3D : Pénombre, AO, Lissage dans un accordéon compact -->
+                        <details class="compact-accordion" style="margin-top:4px;">
+                            <summary>Réglages fins (Pénombre, AO, Lissage)</summary>
+                            <div class="accordion-body">
+                                <div class="relief-slider-row" id="row-relief-softness">
+                                    <span>Pénombre</span>
+                                    <input type="range" id="input-studio-relief-softness" min="0.01" max="0.22" step="0.005" value="0.04">
+                                    <span id="label-studio-relief-softness">4%</span>
+                                </div>
+
+                                <div class="relief-slider-row">
+                                    <span>Occl. Creux (AO)</span>
+                                    <input type="range" id="input-studio-relief-ao" min="0" max="1" step="0.02" value="0.55">
+                                    <span id="label-studio-relief-ao">55%</span>
+                                </div>
+
+                                <div class="relief-slider-row">
+                                    <span>Lissage pentes</span>
+                                    <input type="range" id="input-studio-relief-smooth" min="0" max="1" step="0.02" value="0.00">
+                                    <span id="label-studio-relief-smooth">0%</span>
+                                </div>
+
+                                <div class="relief-slider-row">
+                                    <span>Profondeur alt.</span>
+                                    <input type="range" id="input-studio-relief-hypso" min="0" max="0.35" step="0.01" value="0.08">
+                                    <span id="label-studio-relief-hypso">8%</span>
+                                </div>
+                            </div>
+                        </details>
                     </div>
 
                     <!-- 3. Typographie & Titrage -->
@@ -878,53 +1165,70 @@
                                     <input type="checkbox" id="studio-toggle-contour-labels">
                                     <div class="toggle-switch"></div>
                                 </label>
-                                <label class="toggle-item">
-                                    <span>Sommets & Pics réels (▲)</span>
-                                    <input type="checkbox" id="studio-toggle-peaks" checked>
-                                    <div class="toggle-switch"></div>
-                                </label>
-                                <label class="toggle-item">
-                                    <span>Ombrage 3D du relief (Hillshade)</span>
-                                    <input type="checkbox" id="studio-toggle-hillshade">
-                                    <div class="toggle-switch"></div>
-                                </label>
                             </div>
 
-                            <!-- Calques Mode Routes & Fleuves -->
+                            <!-- Calques Mode Routes & Fleuves / Eau -->
                             <div id="studio-toggles-roads" style="display:none;">
-                                <label class="toggle-item">
-                                    <span>Surfaces en eau (Fleuves larges & Lacs)</span>
+                                <label class="toggle-item" id="row-toggle-waterbodies">
+                                    <span>Surfaces en eau (Fleuves larges, Lacs & Mer)</span>
                                     <input type="checkbox" id="studio-toggle-waterbodies" checked>
                                     <div class="toggle-switch"></div>
                                 </label>
-                                <label class="toggle-item">
+                                <label class="toggle-item" id="row-toggle-waterways">
                                     <span>Affluents & Rivières (Lignes fines)</span>
                                     <input type="checkbox" id="studio-toggle-waterways" checked>
                                     <div class="toggle-switch"></div>
                                 </label>
-                                <label class="toggle-item">
+                                <label class="toggle-item" id="row-toggle-motorways">
                                     <span>Autoroutes & Voies express</span>
                                     <input type="checkbox" id="studio-toggle-motorways" checked>
                                     <div class="toggle-switch"></div>
                                 </label>
-                                <label class="toggle-item">
+                                <label class="toggle-item" id="row-toggle-roads-major">
                                     <span>Routes principales & Avenues</span>
                                     <input type="checkbox" id="studio-toggle-roads-major" checked>
                                     <div class="toggle-switch"></div>
                                 </label>
-                                <label class="toggle-item">
+                                <label class="toggle-item" id="row-toggle-roads-minor">
                                     <span>Rues secondaires & Locales</span>
                                     <input type="checkbox" id="studio-toggle-roads-minor" checked>
                                     <div class="toggle-switch"></div>
                                 </label>
                             </div>
 
+                            <!-- Calques Mode Mix / Relief -->
+                            <div id="studio-toggles-relief" style="display:none;">
+                                <label class="toggle-item" id="row-toggle-mix-relief">
+                                    <span>Relief Ombré 3D (GPU)</span>
+                                    <input type="checkbox" id="studio-toggle-mix-relief" checked>
+                                    <div class="toggle-switch"></div>
+                                </label>
+                                <label class="toggle-item" id="row-toggle-relief-contours">
+                                    <span>Courbes de niveau</span>
+                                    <input type="checkbox" id="studio-toggle-relief-contours">
+                                    <div class="toggle-switch"></div>
+                                </label>
+                            </div>
+
                             <!-- Calques Communs -->
+                            <label class="toggle-item" id="row-toggle-peaks">
+                                <span>Sommets & Pics réels (▲)</span>
+                                <input type="checkbox" id="studio-toggle-peaks" checked>
+                                <div class="toggle-switch"></div>
+                            </label>
                             <label class="toggle-item">
                                 <span>Villes & Communes / Quartiers</span>
                                 <input type="checkbox" id="studio-toggle-cities" checked>
                                 <div class="toggle-switch"></div>
                             </label>
+                            <div class="form-group" id="row-cities-level" style="margin: -2px 0 8px 0;">
+                                <select id="studio-select-cities-level" class="select-control select-control-sm" title="Filtrer la densité et le type de localités affichées">
+                                    <option value="major">Grandes villes uniquement</option>
+                                    <option value="towns">Villes &amp; bourgs</option>
+                                    <option value="villages" selected>Villes &amp; villages</option>
+                                    <option value="all">Tout (incl. quartiers &amp; hameaux)</option>
+                                </select>
+                            </div>
                             <label class="toggle-item">
                                 <span>Échelle & Flèche Nord</span>
                                 <input type="checkbox" id="studio-toggle-scale" checked>
@@ -1067,9 +1371,44 @@
     </div>
 
     <!-- Modale de Progression du Calcul -->
-    <div id="progress-modal">
+    <div id="progress-modal" data-loader-mode="vector">
         <div class="progress-box">
-            <div class="progress-spinner"></div>
+            <div class="progress-art-loader" id="progress-art-loader" aria-hidden="true">
+                <!-- Topo : courbes de niveau concentriques -->
+                <svg class="loader-svg loader-svg-vector" viewBox="0 0 96 64" fill="none">
+                    <path class="loader-draw d1" pathLength="100" d="M10 52 C26 42, 34 12, 52 14 C70 16, 74 44, 86 50" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" opacity="0.45"/>
+                    <path class="loader-draw d2" pathLength="100" d="M18 48 C30 39, 36 19, 51 20 C65 21, 69 40, 79 46" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" opacity="0.72"/>
+                    <path class="loader-draw d3" pathLength="100" d="M27 43 C36 36, 40 25, 50 26 C60 27, 63 37, 70 42" stroke="var(--text-accent)" stroke-width="2.2" stroke-linecap="round"/>
+                    <ellipse class="loader-draw d4" pathLength="100" cx="50" cy="34" rx="8" ry="5" stroke="var(--text-accent)" stroke-width="1.8"/>
+                </svg>
+                <!-- Routes & Fleuves : fleuve sinueux + axes routiers -->
+                <svg class="loader-svg loader-svg-roads" viewBox="0 0 96 64" fill="none">
+                    <path class="loader-draw d1" pathLength="100" d="M8 46 C26 44, 34 22, 52 24 C68 26, 74 16, 88 14" stroke="var(--brand-primary)" stroke-width="3.2" stroke-linecap="round" opacity="0.55"/>
+                    <path class="loader-draw d2" pathLength="100" d="M12 16 L84 52" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity="0.55"/>
+                    <path class="loader-draw d3" pathLength="100" d="M24 54 L66 10" stroke="var(--text-accent)" stroke-width="2.1" stroke-linecap="round"/>
+                    <path class="loader-draw d4" pathLength="100" d="M14 34 L82 34 M48 10 L48 54" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" opacity="0.75"/>
+                </svg>
+                <!-- Relief Ombré 3D : crête montagneuse + ombrage progressif -->
+                <svg class="loader-svg loader-svg-relief" viewBox="0 0 96 64" fill="none">
+                    <path class="loader-shade s1" d="M8 52 L32 22 L46 36 L64 14 L88 52 Z" fill="var(--text-accent)" opacity="0.18"/>
+                    <path class="loader-shade s2" d="M32 22 L46 36 L40 52 L20 52 Z M64 14 L88 52 L64 52 Z" fill="currentColor" opacity="0.16"/>
+                    <path class="loader-draw d1" pathLength="100" d="M8 52 L32 22 L46 36 L64 14 L88 52" stroke="var(--text-accent)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+                    <path class="loader-draw d2" pathLength="100" d="M32 22 L38 38 L34 50 M64 14 L60 32 L66 50" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity="0.75"/>
+                </svg>
+                <!-- Rando IGN : itinéraire en pointillés vers un sommet -->
+                <svg class="loader-svg loader-svg-raster" viewBox="0 0 96 64" fill="none">
+                    <path class="loader-draw d1" pathLength="100" d="M14 48 C28 48, 32 30, 48 32 C62 34, 64 18, 78 18" stroke="var(--text-accent)" stroke-width="2.3" stroke-linecap="round" stroke-dasharray="4 4"/>
+                    <circle class="loader-pulse" cx="14" cy="48" r="3.5" fill="currentColor"/>
+                    <polygon class="loader-pulse" points="78,12 72,22 84,22" fill="var(--text-accent)"/>
+                </svg>
+                <!-- Mode Mix : relief + courbes + tracé combinés -->
+                <svg class="loader-svg loader-svg-mix" viewBox="0 0 96 64" fill="none">
+                    <path class="loader-shade s1" d="M10 50 L36 18 L54 34 L72 16 L86 50 Z" fill="var(--text-accent)" opacity="0.16"/>
+                    <path class="loader-draw d1" pathLength="100" d="M10 50 L36 18 L54 34 L72 16 L86 50" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" opacity="0.8"/>
+                    <path class="loader-draw d2" pathLength="100" d="M12 40 C30 34, 42 46, 62 36 C74 30, 80 34, 86 38" stroke="var(--brand-primary)" stroke-width="2" stroke-linecap="round"/>
+                    <path class="loader-draw d3" pathLength="100" d="M16 28 C34 24, 46 30, 60 24 C70 20, 78 24, 84 26" stroke="var(--text-accent)" stroke-width="1.7" stroke-linecap="round"/>
+                </svg>
+            </div>
             <div class="progress-title" id="progress-step-title">Calcul des Isocontours Topographiques...</div>
             <div class="progress-detail" id="progress-step-detail">Téléchargement du Modèle Numérique de Terrain (MNT) et vectorisation des courbes.</div>
             
@@ -1155,7 +1494,7 @@
                     </section>
                     <section>
                         <h2>Données, confidentialité et stockage</h2>
-                        <p>L’application génère les affiches dans le navigateur. Les clés API optionnelles saisies dans les réglages sont conservées uniquement dans le localStorage de l’utilisateur ; elles ne sont pas enregistrées par Skylense Studio.</p>
+                        <p>L’application génère les affiches exclusivement dans le navigateur (rendu Canvas 2D, SVG et accélération matérielle WebGL2). Les fichiers GPX / Strava importés sont lus localement sur votre appareil et ne sont jamais envoyés sur un serveur. Les clés API optionnelles saisies dans les réglages sont conservées uniquement dans le <code>localStorage</code> de l’utilisateur ; elles ne sont pas enregistrées par Skylense Studio.</p>
                         <p>Les recherches de lieux, tuiles cartographiques, modèles d’altitude et données complémentaires sont transmis aux fournisseurs concernés pour fournir le service. Consultez leurs politiques de confidentialité et leurs conditions d’utilisation.</p>
                     </section>
                     <section>
@@ -1198,6 +1537,7 @@
     <!-- Scripts Cartographiques et Logique Applicative -->
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
     <script src="pbf.js"></script>
+    <script src="relief-renderer.js"></script>
     <script src="app.js"></script>
 </body>
 </html>
