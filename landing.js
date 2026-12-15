@@ -7,22 +7,7 @@
 
     const prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-    /* 1. Subtle parallax on hero photo + alpha contour layers */
-    const heroPhotoBg = document.getElementById("hero-photo-bg");
-    const heroAlphaBg = document.getElementById("hero-alpha-bg");
-    if ((heroPhotoBg || heroAlphaBg) && !prefersReducedMotion) {
-        window.addEventListener("scroll", () => {
-            const y = Math.min(window.scrollY, 900);
-            if (heroPhotoBg) {
-                heroPhotoBg.style.transform = `scale(1.03) translate3d(0, ${(y * 0.1).toFixed(1)}px, 0)`;
-            }
-            if (heroAlphaBg) {
-                heroAlphaBg.style.transform = `translate3d(0, ${(y * 0.18).toFixed(1)}px, 0)`;
-            }
-        }, { passive: true });
-    }
-
-    /* 2. Mobile drawer */
+    /* 1. Mobile drawer */
     const mobileBtn = document.getElementById("mobile-menu-btn");
     const mobileDrawer = document.getElementById("mobile-drawer");
     if (mobileBtn && mobileDrawer) {
@@ -38,7 +23,7 @@
         });
     }
 
-    /* 3. Scroll reveal */
+    /* 2. Scroll reveal */
     const revealEls = document.querySelectorAll("[data-reveal]");
     if ("IntersectionObserver" in window && !prefersReducedMotion) {
         const obs = new IntersectionObserver((entries, observer) => {
@@ -54,7 +39,7 @@
         revealEls.forEach((el) => el.classList.add("is-visible"));
     }
 
-    /* 4. Hero preview cycling (4 real posters) */
+    /* 3. Hero preview cycling (4 real posters) */
     const slides = Array.from(document.querySelectorAll(".hero-preview-slide"));
     const dots = Array.from(document.querySelectorAll(".preview-dot"));
     const previewTitle = document.getElementById("preview-meta-title");
@@ -102,7 +87,7 @@
     }
     startCycle();
 
-    /* 5. Minimal Lightbox */
+    /* 4. Minimal Lightbox */
     const POSTERS = {
         ville: {
             src: "images/ville.png",

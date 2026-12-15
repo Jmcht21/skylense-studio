@@ -1,6 +1,6 @@
 /* ==========================================================================
    SKYLENSE STUDIO — LANDING PAGE STYLESHEET
-   Direction : Photographie aérienne alpine + lignes alpha animées + édition papier
+   Direction : Photographie aérienne alpine + lignes alpha statiques + édition papier
    ========================================================================== */
 
 :root {
@@ -90,7 +90,6 @@ button, input { font: inherit; }
 @media (prefers-reduced-motion: reduce) {
     html { scroll-behavior: auto; }
     [data-reveal] { opacity: 1; transform: none; transition: none; }
-    .hero-alpha-bg { animation: none !important; -webkit-mask-image: none !important; mask-image: none !important; opacity: 0.45 !important; }
 }
 
 /* ==========================================================================
@@ -308,7 +307,7 @@ button, input { font: inherit; }
 }
 
 /* ==========================================================================
-   HERO : FOND PHOTO AÉRIENNE (fond.jpg) + LIGNES ALPHA 16:9 ANIMÉES
+   HERO : FOND PHOTO AÉRIENNE (fond.jpg) + LIGNES ALPHA 16:9 STATIQUES
    ========================================================================== */
 .hero {
     position: relative;
@@ -323,69 +322,24 @@ button, input { font: inherit; }
 
 .hero-photo-bg {
     position: absolute;
-    inset: -3%;
+    inset: 0;
     background-image: url("images/fond.jpg");
     background-size: cover;
     background-position: center;
     opacity: 0.62;
-    transform: scale(1.03);
     pointer-events: none;
-    will-change: transform;
 }
 
-/* Lignes topographiques alpha16-9.png devant la photo, apparition lente et fluide */
+/* Lignes topographiques alpha16-9.png statiques devant la photo */
 .hero-alpha-bg {
     position: absolute;
     inset: 0;
     background-image: url("images/alpha16-9.png");
     background-size: cover;
     background-position: center;
-    filter: brightness(1.45) contrast(1.2);
-    opacity: 0;
+    filter: brightness(1.55) contrast(1.2);
+    opacity: 0.62;
     pointer-events: none;
-    will-change: opacity, transform, mask-position;
-    -webkit-mask-image: linear-gradient(125deg, #000 0%, #000 42%, transparent 56%, transparent 100%);
-    mask-image: linear-gradient(125deg, #000 0%, #000 42%, transparent 56%, transparent 100%);
-    -webkit-mask-size: 260% 260%;
-    mask-size: 260% 260%;
-    -webkit-mask-position: 100% 100%;
-    mask-position: 100% 100%;
-    animation:
-        alpha-reveal-sweep 5.2s cubic-bezier(0.22, 1, 0.36, 1) 0.2s forwards,
-        alpha-float 18s ease-in-out 5.4s infinite alternate;
-}
-
-@keyframes alpha-reveal-sweep {
-    0% {
-        opacity: 0;
-        transform: scale(1.025);
-        -webkit-mask-position: 100% 100%;
-        mask-position: 100% 100%;
-    }
-    30% {
-        opacity: 0.44;
-    }
-    100% {
-        opacity: 0.52;
-        transform: scale(1);
-        -webkit-mask-position: 0% 0%;
-        mask-position: 0% 0%;
-    }
-}
-
-@keyframes alpha-float {
-    0% {
-        opacity: 0.48;
-        transform: scale(1) translate3d(0, 0, 0);
-    }
-    50% {
-        opacity: 0.62;
-        transform: scale(1.018) translate3d(-0.5%, -0.4%, 0);
-    }
-    100% {
-        opacity: 0.42;
-        transform: scale(1.005) translate3d(0.4%, 0.3%, 0);
-    }
 }
 
 .hero-vignette {
@@ -520,12 +474,7 @@ button, input { font: inherit; }
 
 /* Aperçu droit */
 .hero-preview-shell {
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    border-radius: 10px;
-    background: rgba(10, 14, 11, 0.76);
-    backdrop-filter: blur(14px);
-    padding: 16px;
-    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.48);
+    padding: 0;
 }
 
 .hero-preview-frame {
@@ -536,7 +485,8 @@ button, input { font: inherit; }
     border-radius: 4px;
     overflow: hidden;
     cursor: zoom-in;
-    background: #0d120f;
+    background: transparent;
+    box-shadow: 0 24px 48px rgba(0, 0, 0, 0.38);
 }
 
 .hero-preview-slide {
